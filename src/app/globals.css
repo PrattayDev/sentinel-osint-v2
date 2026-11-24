@@ -1,0 +1,74 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 45 75% 97.5%;
+    --foreground: 28 32% 11%;
+    --card: 0 0% 100%;
+    --card-foreground: 28 32% 11%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 28 32% 11%;
+    --primary: 41 96% 47%;
+    --primary-foreground: 28 40% 9%;
+    --secondary: 44 65% 92%;
+    --secondary-foreground: 28 32% 13%;
+    --muted: 43 48% 93%;
+    --muted-foreground: 28 18% 33%;
+    --accent: 44 96% 53%;
+    --accent-foreground: 28 40% 9%;
+    --destructive: 0 74% 48%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 41 42% 81%;
+    --input: 40 38% 76%;
+    --ring: 41 96% 47%;
+    --radius: 0.65rem;
+  }
+
+  .dark {
+    --background: 30 18% 7%;
+    --foreground: 42 35% 94%;
+    --card: 30 16% 10.5%;
+    --card-foreground: 42 35% 94%;
+    --popover: 30 18% 9%;
+    --popover-foreground: 42 35% 94%;
+    --primary: 43 96% 52%;
+    --primary-foreground: 28 40% 9%;
+    --secondary: 32 18% 16%;
+    --secondary-foreground: 42 30% 92%;
+    --muted: 32 16% 15%;
+    --muted-foreground: 38 16% 68%;
+    --accent: 43 96% 52%;
+    --accent-foreground: 28 40% 9%;
+    --destructive: 0 68% 48%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 34 20% 22%;
+    --input: 34 20% 24%;
+    --ring: 43 96% 52%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground antialiased selection:bg-amber-400/35 selection:text-stone-950 dark:selection:text-amber-100;
+  }
+}
+
+/* Warm sunlit golden ambient surface for easy-to-read investigation views */
+.sentinel-grid-bg {
+  background-image:
+    radial-gradient(ellipse 80% 45% at 50% -10%, rgba(251, 191, 36, 0.18), transparent),
+    radial-gradient(rgba(217, 119, 6, 0.08) 1px, transparent 1px);
+  background-size: 100% 100%, 24px 24px;
+}
+
+.dark .sentinel-grid-bg {
+  background-image:
+    radial-gradient(ellipse 80% 40% at 50% -10%, rgba(245, 158, 11, 0.1), transparent),
+    radial-gradient(rgba(245, 158, 11, 0.07) 1px, transparent 1px);
+  background-size: 100% 100%, 24px 24px;
+}

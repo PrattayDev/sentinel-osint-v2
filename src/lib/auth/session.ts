@@ -1,0 +1,729 @@
+import { cookies } from "next/headers";
+import { z } from "zod";
+import { withServiceRoleDb, withUserRls } from "@/lib/db";
+import { createSupabaseServerClient } from "@/lib/db/supabase";
+import { isSupabaseConfigured, getEnv } from "@/lib/config/env";
+import {
+  hashPassword,
+  verifyPassword,
+  generateOpaqueToken,
+  sha256Hex,
+  encryptServerSecret,
+  decryptServerSecret,
+} from "@/lib/auth/crypto";
+import {
+  generateTotpSecret,
+  verifyTotpCode,
+  buildTotpOtpAuthUri,
+} from "@/lib/auth/totp";
+import { recordAuditEvent } from "@/lib/security/audit";
+
+export const SESSION_COOKIE_NAME = "sentinel_session";
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const MAX_FAILED_LOGINS = 5;
+const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
+
+export interface AuthenticatedUser {
+  id: string;
+  email: string;
+  fullName: string;
+  systemRole: "analyst" | "admin";
+  mfaEnabled: boolean;
+  defaultWorkspaceId: string;
+  workspaceRole: "owner" | "admin" | "analyst" | "viewer";
+  authBackend: "supabase" | "local_postgres";
+}
+
+export class AuthError extends Error {
+  public readonly statusCode: number;
+  public readonly code: string;
+  constructor(message: string, statusCode = 401, code = "UNAUTHORIZED") {
+    super(message);
+    this.name = "AuthError";
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+export const registerInputSchema = z.object({
+  email: z.string().trim().email("Valid email address is required").max(254),
+  fullName: z.string().trim().min(2, "Full name must be at least 2 characters").max(120),
+  password: z
+    .string()
+    .min(10, "Password must be at least 10 characters")
+    .max(128)
+    .regex(/[A-Z]/, "Password must contain at least one uppercase letter")
+    .regex(/[a-z]/, "Password must contain at least one lowercase letter")
+    .regex(/[0-9]/, "Password must contain at least one digit"),
+  acceptEthicalUse: z.literal(true, {
+    errorMap: () => ({
+      message: "You must accept the Lawful & Ethical OSINT Responsible-Use terms to register.",
+    }),
+  }),
+});
+
+export const loginInputSchema = z.object({
+  email: z.string().trim().email().max(254),
+  password: z.string().min(1).max(128),
+  totpCode: z.string().trim().optional(),
+});
+
+async function ensureProfileAndWorkspaceForUser(params: {
+  userId?: string;
+  email: string;
+  fullName: string;
+}): Promise<{ userId: string; workspaceId: string }> {
+  return withServiceRoleDb(async (tx) => {
+    const normalizedEmail = params.email.trim().toLowerCase();
+    const existing = await tx.query<{
+      id: string;
+      default_workspace_id: string | null;
+    }>("SELECT id, default_workspace_id FROM public.profiles WHERE email = $1", [
+      normalizedEmail,
+    ]);
+
+    if (existing.rows.length > 0 && existing.rows[0].default_workspace_id) {
+      return {
+        userId: existing.rows[0].id,
+        workspaceId: existing.rows[0].default_workspace_id,
+      };
+    }
+
+    const insertedProfile =
+      existing.rows.length > 0
+        ? existing.rows[0]
+        : (
+            await tx.query<{ id: string; default_workspace_id: string | null }>(
+              `INSERT INTO public.profiles (id, email, full_name, system_role, ethical_use_accepted_at)
+               VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, 'analyst', NOW())
+               RETURNING id, default_workspace_id`,
+              [params.userId ?? null, normalizedEmail, params.fullName]
+            )
+          ).rows[0];
+
+    const slug = `ws-${insertedProfile.id.slice(0, 8)}-${Date.now().toString(36)}`;
+    const wsRes = await tx.query<{ id: string }>(
+      `INSERT INTO public.workspaces (name, slug, owner_id, is_personal)
+       VALUES ($1, $2, $3, true)
+       RETURNING id`,
+      [`${params.fullName || normalizedEmail}'s Workspace`, slug, insertedProfile.id]
+    );
+    const workspaceId = wsRes.rows[0].id;
+
+    await tx.query(
+      `INSERT INTO public.workspace_members (workspace_id, user_id, role)
+       VALUES ($1, $2, 'owner')
+       ON CONFLICT (workspace_id, user_id) DO NOTHING`,
+      [workspaceId, insertedProfile.id]
+    );
+
+    await tx.query(
+      `INSERT INTO public.retention_policies (workspace_id, updated_by)
+       VALUES ($1, $2)
+       ON CONFLICT (workspace_id) DO NOTHING`,
+      [workspaceId, insertedProfile.id]
+    );
+
+    await tx.query(
+      "UPDATE public.profiles SET default_workspace_id = $1 WHERE id = $2",
+      [workspaceId, insertedProfile.id]
+    );
+
+    return { userId: insertedProfile.id, workspaceId };
+  });
+}
+
+export async function registerUserAccount(
+  rawInput: unknown,
+  meta?: { ipAddress?: string; userAgent?: string }
+): Promise<{ user: AuthenticatedUser; sessionToken?: string }> {
+  const input = registerInputSchema.parse(rawInput);
+  const normalizedEmail = input.email.toLowerCase();
+
+  if (isSupabaseConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) throw new AuthError("Supabase client unavailable", 500);
+    const { data, error } = await supabase.auth.signUp({
+      email: normalizedEmail,
+      password: input.password,
+      options: {
+        data: {
+          full_name: input.fullName,
+          ethical_use_accepted: true,
+        },
+      },
+    });
+    if (error || !data.user) {
+      throw new AuthError(error?.message || "Registration failed", 400, "SIGNUP_FAILED");
+    }
+    const { userId, workspaceId } = await ensureProfileAndWorkspaceForUser({
+      userId: data.user.id,
+      email: normalizedEmail,
+      fullName: input.fullName,
+    });
+    await recordAuditEvent({
+      workspaceId,
+      actorId: userId,
+      action: "auth.register",
+      resourceType: "profile",
+      resourceId: userId,
+      ipAddress: meta?.ipAddress,
+    });
+    return {
+      user: {
+        id: userId,
+        email: normalizedEmail,
+        fullName: input.fullName,
+        systemRole: "analyst",
+        mfaEnabled: false,
+        defaultWorkspaceId: workspaceId,
+        workspaceRole: "owner",
+        authBackend: "supabase",
+      },
+    };
+  }
+
+  // Local PostgreSQL Auth Mode
+  const existingCheck = await withServiceRoleDb(async (tx) =>
+    tx.query<{ id: string }>("SELECT id FROM public.profiles WHERE email = $1", [
+      normalizedEmail,
+    ])
+  );
+  if (existingCheck.rows.length > 0) {
+    throw new AuthError(
+      "An account with this email address already exists.",
+      409,
+      "EMAIL_EXISTS"
+    );
+  }
+
+  const { hash, salt } = await hashPassword(input.password);
+  const { userId, workspaceId } = await ensureProfileAndWorkspaceForUser({
+    email: normalizedEmail,
+    fullName: input.fullName,
+  });
+
+  const rawToken = generateOpaqueToken(32);
+  const tokenHash = sha256Hex(rawToken);
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+
+  await withServiceRoleDb(async (tx) => {
+    await tx.query(
+      `INSERT INTO public.local_auth_credentials (user_id, password_hash, password_salt)
+       VALUES ($1, $2, $3)`,
+      [userId, hash, salt]
+    );
+    await tx.query(
+      `INSERT INTO public.local_auth_sessions
+        (user_id, token_hash, mfa_verified, ip_address, user_agent, expires_at)
+       VALUES ($1, $2, true, $3, $4, $5)`,
+      [
+        userId,
+        tokenHash,
+        meta?.ipAddress ?? null,
+        meta?.userAgent ?? null,
+        expiresAt.toISOString(),
+      ]
+    );
+  });
+
+  await recordAuditEvent({
+    workspaceId,
+    actorId: userId,
+    action: "auth.register",
+    resourceType: "profile",
+    resourceId: userId,
+    ipAddress: meta?.ipAddress,
+  });
+
+  return {
+    sessionToken: rawToken,
+    user: {
+      id: userId,
+      email: normalizedEmail,
+      fullName: input.fullName,
+      systemRole: "analyst",
+      mfaEnabled: false,
+      defaultWorkspaceId: workspaceId,
+      workspaceRole: "owner",
+      authBackend: "local_postgres",
+    },
+  };
+}
+
+export async function loginUserAccount(
+  rawInput: unknown,
+  meta?: { ipAddress?: string; userAgent?: string }
+): Promise<{ user: AuthenticatedUser; sessionToken?: string }> {
+  const input = loginInputSchema.parse(rawInput);
+  const normalizedEmail = input.email.toLowerCase();
+
+  if (isSupabaseConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) throw new AuthError("Supabase client unavailable", 500);
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: normalizedEmail,
+      password: input.password,
+    });
+    if (error || !data.user) {
+      await recordAuditEvent({
+        action: "auth.login_failed",
+        resourceType: "profile",
+        ipAddress: meta?.ipAddress,
+        metadata: { email: normalizedEmail },
+      });
+      throw new AuthError("Invalid email or password", 401, "INVALID_CREDENTIALS");
+    }
+    const { userId, workspaceId } = await ensureProfileAndWorkspaceForUser({
+      userId: data.user.id,
+      email: normalizedEmail,
+      fullName: String(data.user.user_metadata?.full_name || normalizedEmail),
+    });
+    await recordAuditEvent({
+      workspaceId,
+      actorId: userId,
+      action: "auth.login_success",
+      resourceType: "profile",
+      resourceId: userId,
+      ipAddress: meta?.ipAddress,
+    });
+    return {
+      user: {
+        id: userId,
+        email: normalizedEmail,
+        fullName: String(data.user.user_metadata?.full_name || normalizedEmail),
+        systemRole: "analyst",
+        mfaEnabled: false,
+        defaultWorkspaceId: workspaceId,
+        workspaceRole: "owner",
+        authBackend: "supabase",
+      },
+    };
+  }
+
+  // Local PostgreSQL Auth Mode
+  const accountData = await withServiceRoleDb(async (tx) => {
+    const res = await tx.query<{
+      id: string;
+      email: string;
+      full_name: string;
+      system_role: "analyst" | "admin";
+      mfa_enabled: boolean;
+      default_workspace_id: string;
+      ws_role: "owner" | "admin" | "analyst" | "viewer" | null;
+      password_hash: string;
+      password_salt: string;
+      totp_secret_encrypted: string | null;
+      failed_login_attempts: number;
+      locked_until: string | null;
+    }>(
+      `SELECT p.id, p.email, p.full_name, p.system_role, p.mfa_enabled, p.default_workspace_id,
+              wm.role AS ws_role,
+              c.password_hash, c.password_salt, c.totp_secret_encrypted,
+              c.failed_login_attempts, c.locked_until
+       FROM public.profiles p
+       JOIN public.local_auth_credentials c ON c.user_id = p.id
+       LEFT JOIN public.workspace_members wm
+         ON wm.workspace_id = p.default_workspace_id AND wm.user_id = p.id
+       WHERE p.email = $1`,
+      [normalizedEmail]
+    );
+    return res.rows[0] ?? null;
+  });
+
+  if (!accountData) {
+    // Perform dummy scrypt calculation to equalize timing against user enumeration
+    await hashPassword(input.password);
+    await recordAuditEvent({
+      action: "auth.login_failed",
+      resourceType: "profile",
+      ipAddress: meta?.ipAddress,
+      metadata: { reason: "unknown_email" },
+    });
+    throw new AuthError("Invalid email or password.", 401, "INVALID_CREDENTIALS");
+  }
+
+  const lockoutExpired =
+    accountData.locked_until !== null &&
+    new Date(accountData.locked_until).getTime() <= Date.now();
+
+  if (accountData.locked_until && !lockoutExpired) {
+    throw new AuthError(
+      "Account temporarily locked due to repeated failed login attempts. Try again later.",
+      429,
+      "ACCOUNT_LOCKED"
+    );
+  }
+
+  const validPwd = await verifyPassword(
+    input.password,
+    accountData.password_hash,
+    accountData.password_salt
+  );
+
+  if (!validPwd) {
+    // Reset counter if a previous lockout window already elapsed
+    const priorAttempts = lockoutExpired ? 0 : accountData.failed_login_attempts;
+    const nextAttempts = priorAttempts + 1;
+    const lockedUntil =
+      nextAttempts >= MAX_FAILED_LOGINS
+        ? new Date(Date.now() + LOCKOUT_DURATION_MS).toISOString()
+        : null;
+
+    await withServiceRoleDb(async (tx) => {
+      await tx.query(
+        `UPDATE public.local_auth_credentials
+         SET failed_login_attempts = $1, locked_until = $2, updated_at = NOW()
+         WHERE user_id = $3`,
+        [nextAttempts, lockedUntil, accountData.id]
+      );
+    });
+
+    await recordAuditEvent({
+      workspaceId: accountData.default_workspace_id,
+      actorId: accountData.id,
+      action: "auth.login_failed",
+      resourceType: "profile",
+      resourceId: accountData.id,
+      ipAddress: meta?.ipAddress,
+      metadata: { attempts: nextAttempts, locked: Boolean(lockedUntil) },
+    });
+
+    throw new AuthError("Invalid email or password.", 401, "INVALID_CREDENTIALS");
+  }
+
+  if (accountData.mfa_enabled && accountData.totp_secret_encrypted) {
+    if (!input.totpCode) {
+      throw new AuthError(
+        "Multi-factor authentication code is required for this account.",
+        401,
+        "MFA_REQUIRED"
+      );
+    }
+    const secret = decryptServerSecret(accountData.totp_secret_encrypted);
+    if (!verifyTotpCode(secret, input.totpCode)) {
+      await recordAuditEvent({
+        workspaceId: accountData.default_workspace_id,
+        actorId: accountData.id,
+        action: "auth.mfa_failed",
+        resourceType: "profile",
+        resourceId: accountData.id,
+        ipAddress: meta?.ipAddress,
+      });
+      throw new AuthError("Invalid two-factor authentication code.", 401, "INVALID_MFA");
+    }
+  }
+
+  const rawToken = generateOpaqueToken(32);
+  const tokenHash = sha256Hex(rawToken);
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+
+  await withServiceRoleDb(async (tx) => {
+    await tx.query(
+      `UPDATE public.local_auth_credentials
+       SET failed_login_attempts = 0, locked_until = NULL, updated_at = NOW()
+       WHERE user_id = $1`,
+      [accountData.id]
+    );
+    await tx.query(
+      `INSERT INTO public.local_auth_sessions
+        (user_id, token_hash, mfa_verified, ip_address, user_agent, expires_at)
+       VALUES ($1, $2, true, $3, $4, $5)`,
+      [
+        accountData.id,
+        tokenHash,
+        meta?.ipAddress ?? null,
+        meta?.userAgent ?? null,
+        expiresAt.toISOString(),
+      ]
+    );
+  });
+
+  await recordAuditEvent({
+    workspaceId: accountData.default_workspace_id,
+    actorId: accountData.id,
+    action: "auth.login_success",
+    resourceType: "profile",
+    resourceId: accountData.id,
+    ipAddress: meta?.ipAddress,
+  });
+
+  return {
+    sessionToken: rawToken,
+    user: {
+      id: accountData.id,
+      email: accountData.email,
+      fullName: accountData.full_name,
+      systemRole: accountData.system_role,
+      mfaEnabled: accountData.mfa_enabled,
+      defaultWorkspaceId: accountData.default_workspace_id,
+      workspaceRole: accountData.ws_role ?? "analyst",
+      authBackend: "local_postgres",
+    },
+  };
+}
+
+export async function resolveUserFromSessionToken(
+  rawToken?: string | null
+): Promise<AuthenticatedUser | null> {
+  if (!rawToken) return null;
+  const tokenHash = sha256Hex(rawToken);
+
+  return withServiceRoleDb(async (tx) => {
+    const res = await tx.query<{
+      user_id: string;
+      email: string;
+      full_name: string;
+      system_role: "analyst" | "admin";
+      mfa_enabled: boolean;
+      default_workspace_id: string;
+      ws_role: "owner" | "admin" | "analyst" | "viewer" | null;
+    }>(
+      `SELECT s.user_id, p.email, p.full_name, p.system_role, p.mfa_enabled, p.default_workspace_id,
+              wm.role AS ws_role
+       FROM public.local_auth_sessions s
+       JOIN public.profiles p ON p.id = s.user_id
+       LEFT JOIN public.workspace_members wm
+         ON wm.workspace_id = p.default_workspace_id AND wm.user_id = p.id
+       WHERE s.token_hash = $1
+         AND s.revoked_at IS NULL
+         AND s.expires_at > NOW()`,
+      [tokenHash]
+    );
+
+    if (res.rows.length === 0) return null;
+    const row = res.rows[0];
+    return {
+      id: row.user_id,
+      email: row.email,
+      fullName: row.full_name,
+      systemRole: row.system_role,
+      mfaEnabled: row.mfa_enabled,
+      defaultWorkspaceId: row.default_workspace_id,
+      workspaceRole: row.ws_role ?? "analyst",
+      authBackend: "local_postgres",
+    };
+  });
+}
+
+export async function getOptionalServerSession(): Promise<AuthenticatedUser | null> {
+  if (isSupabaseConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (!supabase) return null;
+    const { data } = await supabase.auth.getUser();
+    if (!data.user || !data.user.email) return null;
+    const { userId, workspaceId } = await ensureProfileAndWorkspaceForUser({
+      userId: data.user.id,
+      email: data.user.email,
+      fullName: String(data.user.user_metadata?.full_name || data.user.email),
+    });
+    const profileMeta = await withServiceRoleDb(async (tx) => {
+      const r = await tx.query<{
+        full_name: string;
+        system_role: "analyst" | "admin";
+        mfa_enabled: boolean;
+        ws_role: "owner" | "admin" | "analyst" | "viewer" | null;
+      }>(
+        `SELECT p.full_name, p.system_role, p.mfa_enabled, wm.role AS ws_role
+         FROM public.profiles p
+         LEFT JOIN public.workspace_members wm
+           ON wm.workspace_id = $2 AND wm.user_id = p.id
+         WHERE p.id = $1`,
+        [userId, workspaceId]
+      );
+      return r.rows[0] ?? null;
+    });
+    return {
+      id: userId,
+      email: data.user.email,
+      fullName: profileMeta?.full_name || String(data.user.user_metadata?.full_name || data.user.email),
+      systemRole: profileMeta?.system_role ?? "analyst",
+      mfaEnabled: Boolean(profileMeta?.mfa_enabled),
+      defaultWorkspaceId: workspaceId,
+      workspaceRole: profileMeta?.ws_role ?? "analyst",
+      authBackend: "supabase",
+    };
+  }
+
+  const cookieStore = await cookies();
+  const rawToken = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+  return resolveUserFromSessionToken(rawToken);
+}
+
+export async function requireServerSession(): Promise<AuthenticatedUser> {
+  const user = await getOptionalServerSession();
+  if (!user) {
+    throw new AuthError("Authentication required.", 401, "UNAUTHENTICATED");
+  }
+  return user;
+}
+
+export async function revokeSessionToken(rawToken?: string | null): Promise<void> {
+  if (isSupabaseConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (supabase) await supabase.auth.signOut();
+    return;
+  }
+  if (!rawToken) return;
+  const tokenHash = sha256Hex(rawToken);
+  await withServiceRoleDb(async (tx) => {
+    await tx.query(
+      "UPDATE public.local_auth_sessions SET revoked_at = NOW() WHERE token_hash = $1",
+      [tokenHash]
+    );
+  });
+}
+
+export async function setSessionCookieOnResponse(rawToken: string): Promise<void> {
+  const env = getEnv();
+  const cookieStore = await cookies();
+  cookieStore.set(SESSION_COOKIE_NAME, rawToken, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: env.NODE_ENV === "production" && env.NEXT_PUBLIC_APP_URL.startsWith("https://"),
+    path: "/",
+    maxAge: Math.floor(SESSION_TTL_MS / 1000),
+  });
+}
+
+export async function clearSessionCookieOnResponse(): Promise<void> {
+  const cookieStore = await cookies();
+  cookieStore.delete(SESSION_COOKIE_NAME);
+}
+
+export async function requestPasswordResetToken(email: string): Promise<{
+  issued: boolean;
+  localDevResetToken?: string;
+}> {
+  const normalized = email.trim().toLowerCase();
+  if (isSupabaseConfigured()) {
+    const supabase = await createSupabaseServerClient();
+    if (supabase) {
+      await supabase.auth.resetPasswordForEmail(normalized);
+    }
+    return { issued: true };
+  }
+
+  const rawResetToken = generateOpaqueToken(24);
+  const resetHash = sha256Hex(rawResetToken);
+  const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
+  const updated = await withServiceRoleDb(async (tx) => {
+    const userRes = await tx.query<{ id: string }>(
+      "SELECT id FROM public.profiles WHERE email = $1",
+      [normalized]
+    );
+    if (userRes.rows.length === 0) return false;
+    await tx.query(
+      `UPDATE public.local_auth_credentials
+       SET reset_token_hash = $1, reset_expires_at = $2, updated_at = NOW()
+       WHERE user_id = $3`,
+      [resetHash, expiresAt, userRes.rows[0].id]
+    );
+    return true;
+  });
+
+  const env = getEnv();
+  return {
+    issued: true,
+    // Only returned in test/dev when SMTP is not configured; never exposed in production
+    ...(updated && env.NODE_ENV !== "production" ? { localDevResetToken: rawResetToken } : {}),
+  };
+}
+
+export async function completePasswordReset(
+  rawResetToken: string,
+  newPassword: string
+): Promise<void> {
+  const pwdCheck = registerInputSchema.shape.password.parse(newPassword);
+  const tokenHash = sha256Hex(rawResetToken.trim());
+  const { hash, salt } = await hashPassword(pwdCheck);
+
+  await withServiceRoleDb(async (tx) => {
+    const res = await tx.query<{ user_id: string }>(
+      `SELECT user_id FROM public.local_auth_credentials
+       WHERE reset_token_hash = $1 AND reset_expires_at > NOW()`,
+      [tokenHash]
+    );
+    if (res.rows.length === 0) {
+      throw new AuthError("Invalid or expired password reset token.", 400, "INVALID_RESET_TOKEN");
+    }
+    const userId = res.rows[0].user_id;
+    await tx.query(
+      `UPDATE public.local_auth_credentials
+       SET password_hash = $1, password_salt = $2, reset_token_hash = NULL,
+           reset_expires_at = NULL, failed_login_attempts = 0, locked_until = NULL, updated_at = NOW()
+       WHERE user_id = $3`,
+      [hash, salt, userId]
+    );
+    // Invalidate all existing sessions on password reset
+    await tx.query(
+      "UPDATE public.local_auth_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
+      [userId]
+    );
+    await recordAuditEvent(
+      {
+        actorId: userId,
+        action: "auth.password_reset_completed",
+        resourceType: "profile",
+        resourceId: userId,
+      },
+      tx
+    );
+  });
+}
+
+export async function enrollUserTotpMfa(userId: string, email: string) {
+  const secret = generateTotpSecret(20);
+  const encrypted = encryptServerSecret(secret);
+  await withServiceRoleDb(async (tx) => {
+    await tx.query(
+      "UPDATE public.local_auth_credentials SET totp_secret_encrypted = $1, updated_at = NOW() WHERE user_id = $2",
+      [encrypted, userId]
+    );
+  });
+  return {
+    secret,
+    otpauthUri: buildTotpOtpAuthUri(email, secret),
+  };
+}
+
+export async function confirmAndEnableTotpMfa(userId: string, code: string): Promise<void> {
+  await withServiceRoleDb(async (tx) => {
+    const res = await tx.query<{ totp_secret_encrypted: string | null }>(
+      "SELECT totp_secret_encrypted FROM public.local_auth_credentials WHERE user_id = $1",
+      [userId]
+    );
+    const enc = res.rows[0]?.totp_secret_encrypted;
+    if (!enc) {
+      throw new AuthError("MFA enrollment not initiated.", 400, "MFA_NOT_INITIATED");
+    }
+    const secret = decryptServerSecret(enc);
+    if (!verifyTotpCode(secret, code)) {
+      throw new AuthError("Invalid verification code.", 400, "INVALID_MFA_CODE");
+    }
+    await tx.query("UPDATE public.profiles SET mfa_enabled = true WHERE id = $1", [userId]);
+    await recordAuditEvent(
+      {
+        actorId: userId,
+        action: "auth.mfa_enabled",
+        resourceType: "profile",
+        resourceId: userId,
+      },
+      tx
+    );
+  });
+}
+
+export async function deleteUserAccountHard(userId: string): Promise<void> {
+  await recordAuditEvent({
+    actorId: null,
+    action: "auth.account_hard_deleted",
+    resourceType: "profile",
+    resourceId: userId,
+  });
+
+  await withUserRls(userId, async (tx) => {
+    await tx.query("DELETE FROM public.profiles WHERE id = $1", [userId]);
+  });
+}

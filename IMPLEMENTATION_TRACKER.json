@@ -1,0 +1,207 @@
+{
+  "project": "Sentinel OSINT",
+  "version": "1.0.0",
+  "lastUpdated": "2026-10-29T18:15:00+06:00",
+  "tasks": [
+    {
+      "id": "PH0-01",
+      "description": "Inspect workspace, verify public reference site without auth bypass, verify official provider API specs, and author Phase 0 architecture & security documentation.",
+      "priority": "P0",
+      "status": "tested",
+      "relatedFiles": [
+        "ARCHITECTURE.md",
+        "SECURITY_MODEL.md",
+        "INTEGRATIONS.md",
+        "FEATURE_MATRIX.md",
+        "IMPLEMENTATION_PLAN.md",
+        "IMPLEMENTATION_TRACKER.json"
+      ],
+      "dependencies": [],
+      "tests": [],
+      "blockingIssue": null
+    },
+    {
+      "id": "PH1-01",
+      "description": "Initialize Next.js 15 TypeScript project, Tailwind CSS cybersecurity theme, Radix/shadcn UI primitives, Zod environment validation, and structured logger with secret redaction.",
+      "priority": "P0",
+      "status": "tested",
+      "relatedFiles": [
+        "package.json",
+        "tsconfig.json",
+        "next.config.ts",
+        "tailwind.config.ts",
+        "src/lib/config/env.ts",
+        "src/lib/logger.ts",
+        "src/app/globals.css"
+      ],
+      "dependencies": ["PH0-01"],
+      "tests": [
+        "tests/unit/ui-components.test.tsx"
+      ],
+      "blockingIssue": null
+    },
+    {
+      "id": "PH1-02",
+      "description": "Create PostgreSQL migrations (21 tables, UUIDs, FKs, GIN/B-tree indexes, role-escalation trigger) and FORCE Row Level Security policies with dual Supabase SSR / Embedded PostgreSQL 16 (PGlite) executor.",
+      "priority": "P0",
+      "status": "tested",
+      "relatedFiles": [
+        "supabase/migrations/0001_initial_schema.sql",
+        "supabase/migrations/0002_rls_policies.sql",
+        "src/lib/db/index.ts",
+        "src/lib/db/supabase.ts",
+        "scripts/migrate.ts"
+      ],
+      "dependencies": ["PH1-01"],
+      "tests": [
+        "tests/security/auth-and-rls.test.ts"
+      ],
+      "blockingIssue": null
+    },
+    {
+      "id": "PH1-03",
+      "description": "Implement authentication (signup with ethical-use acceptance, login with 5-attempt lockout, logout revocation, password reset, optional TOTP MFA, hard account deletion), workspace RBAC, and protected 16-section dashboard layout.",
+      "priority": "P0",
+      "status": "tested",
+      "relatedFiles": [
+        "src/lib/auth/crypto.ts",
+        "src/lib/auth/totp.ts",
+        "src/lib/auth/session.ts",
+        "src/app/api/auth/",
+        "src/app/(auth)/login/page.tsx",
+        "src/components/layout/DashboardShell.tsx",
+        "src/app/(dashboard)/page.tsx"
+      ],
+      "dependencies": ["PH1-02"],
+      "tests": [
+        "tests/security/auth-and-rls.test.ts",
+        "tests/e2e/sentinel.spec.ts"
+      ],
+      "blockingIssue": null
+    },
+    {
+      "id": "PH2-01",
+      "description": "Implement SSRF & DNS-rebinding guard (IPv4/IPv6/mapped-v6/NAT64/6to4/IMDS blocklist + IP-pinned sockets), CSV formula-injection sanitizer, untrusted HTML/attribute sanitizer, and sliding-window rate limiter.",
+      "priority": "P0",
+      "status": "tested",
+      "relatedFiles": [
+        "src/lib/security/ssrf-guard.ts",
+        "src/lib/security/csv-safe.ts",
+        "src/lib/security/sanitize.ts",
+        "src/lib/security/rate-limiter.ts",
+        "src/lib/security/audit.ts"
+      ],
+      "dependencies": ["PH1-01"],
+      "tests": [
+        "tests/security/ssrf-and-upload.test.ts",
+        "tests/unit/validators-and-sanitizers.test.ts"
+      ],
+      "blockingIssue": null
+    },
+    {
+      "id": "PH2-02",
+      "description": "Implement OsintProvider contract, Universal Investigation Engine (validation, scope/consent, concurrent bounded execution, cancellation, rerun, normalization, deduplication), and core P0 live providers (Cloudflare DoH, IANA/RIR RDAP, RIPEstat ASN, TLS, Safe HTTP).",
+      "priority": "P0",
+      "status": "tested",
+      "relatedFiles": [
+        "src/lib/providers/types.ts",
+        "src/lib/providers/validators.ts",
+        "src/lib/providers/registry.ts",
+        "src/lib/engine/orchestrator.ts",
+        "src/lib/providers/adapters/local-identity.ts",
+        "src/lib/providers/adapters/cloudflare-doh.ts",
+        "src/lib/providers/adapters/rdap-registry.ts",
+        "src/lib/providers/adapters/ripestat-asn.ts",
+        "src/lib/providers/adapters/tls-inspector.ts",
+        "src/lib/providers/adapters/safe-http.ts"
+      ],
+      "dependencies": ["PH1-02", "PH2-01"],
+      "tests": [
+        "tests/integration/providers-and-engine.test.ts",
+        "tests/e2e/sentinel.spec.ts"
+      ],
+      "blockingIssue": null
+    },
+    {
+      "id": "PH3-01",
+      "description": "Implement P1/P2 intelligence adapters: Identity (disposable email, libphonenumber, HIBP v3), CT logs (crt.sh), Wayback/CDX, Public Profiles, GLEIF LEI, VirusTotal v3, AbuseIPDB v2, Safe Browsing v4, IPinfo, Shodan, Censys, Brave Search, and ThreatFox.",
+      "priority": "P1",
+      "status": "tested",
+      "relatedFiles": [
+        "src/lib/providers/adapters/crtsh-ct.ts",
+        "src/lib/providers/adapters/wayback-archive.ts",
+        "src/lib/providers/adapters/public-profiles.ts",
+        "src/lib/providers/adapters/gleif-lei.ts",
+        "src/lib/providers/adapters/authenticated-threat-intel.ts"
+      ],
+      "dependencies": ["PH2-02"],
+      "tests": [
+        "tests/integration/providers-and-engine.test.ts"
+      ],
+      "blockingIssue": "Optional external API keys (VIRUSTOTAL_API_KEY, ABUSEIPDB_API_KEY, HIBP_API_KEY, GOOGLE_SAFE_BROWSING_API_KEY, IPINFO_TOKEN, SHODAN_API_KEY, CENSYS_PAT, BRAVE_SEARCH_API_KEY, THREATFOX_AUTH_KEY) are user-supplied; unconfigured adapters report status='not_configured' as verified in integration tests."
+    },
+    {
+      "id": "PH4-01",
+      "description": "Implement Case Management workspace, Evidence Library, chronological Timeline, interactive React Flow Entity-Relationship Graph, Sandboxed Media/PDF/OOXML/OCR Forensics (default GPS redaction), and PDF/JSON/CSV/STIX 2.1 Reporting Engine.",
+      "priority": "P1",
+      "status": "tested",
+      "relatedFiles": [
+        "src/app/(dashboard)/cases/page.tsx",
+        "src/app/(dashboard)/cases/[id]/page.tsx",
+        "src/app/(dashboard)/graph/page.tsx",
+        "src/app/(dashboard)/media/page.tsx",
+        "src/app/(dashboard)/evidence/page.tsx",
+        "src/app/(dashboard)/reports/page.tsx",
+        "src/lib/media/forensics.ts",
+        "src/lib/reports/generator.ts",
+        "src/lib/ai/summarizer.ts"
+      ],
+      "dependencies": ["PH3-01"],
+      "tests": [
+        "tests/security/ssrf-and-upload.test.ts",
+        "tests/integration/providers-and-engine.test.ts"
+      ],
+      "blockingIssue": null
+    },
+    {
+      "id": "PH5-01",
+      "description": "Execute full Security Hardening & Acceptance Test Matrix (Vitest unit, security, integration + Playwright Chromium E2E UI tests) and Next.js 15 production build verification.",
+      "priority": "P0",
+      "status": "tested",
+      "relatedFiles": [
+        "tests/unit/validators-and-sanitizers.test.ts",
+        "tests/unit/ui-components.test.tsx",
+        "tests/security/ssrf-and-upload.test.ts",
+        "tests/security/auth-and-rls.test.ts",
+        "tests/integration/providers-and-engine.test.ts",
+        "tests/e2e/sentinel.spec.ts"
+      ],
+      "dependencies": ["PH4-01"],
+      "tests": [
+        "tests/e2e/sentinel.spec.ts"
+      ],
+      "blockingIssue": null
+    },
+    {
+      "id": "PH6-01",
+      "description": "Implement standalone Node.js worker, operational /api/health endpoint, Vercel & Supabase deployment configs, and complete documentation suite (README, API_KEYS_SETUP, TESTING, DEPLOYMENT, LIMITATIONS).",
+      "priority": "P1",
+      "status": "tested",
+      "relatedFiles": [
+        "worker/index.ts",
+        "src/app/api/health/route.ts",
+        "vercel.json",
+        "README.md",
+        "API_KEYS_SETUP.md",
+        "TESTING.md",
+        "DEPLOYMENT.md",
+        "LIMITATIONS.md"
+      ],
+      "dependencies": ["PH5-01"],
+      "tests": [
+        "tests/e2e/sentinel.spec.ts"
+      ],
+      "blockingIssue": "Remote cloud deployment to Vercel/Supabase requires user cloud account credentials (NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, VERCEL_TOKEN); all production build artifacts, migrations, and vercel.json are verified locally."
+    }
+  ]
+}
