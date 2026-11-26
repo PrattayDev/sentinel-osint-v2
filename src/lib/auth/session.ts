@@ -2,7 +2,7 @@ import { cookies } from "next/headers";
 import { z } from "zod";
 import { withServiceRoleDb, withUserRls } from "@/lib/db";
 import { createSupabaseServerClient } from "@/lib/db/supabase";
-import { isSupabaseConfigured, getEnv } from "@/lib/config/env";
+import { isSupabaseConfigured, isRemotePostgresConfigured, getEnv } from "@/lib/config/env";
 import {
   hashPassword,
   verifyPassword,
@@ -133,10 +133,25 @@ async function ensureProfileAndWorkspaceForUser(params: {
   });
 }
 
+function assertPersistentAuthDatabase(): void {
+  if (
+    process.env.VERCEL === "1" &&
+    !isRemotePostgresConfigured() &&
+    !isSupabaseConfigured()
+  ) {
+    throw new AuthError(
+      "A persistent cloud PostgreSQL database (DATABASE_URL) must be connected in Vercel before accounts and sessions can persist across serverless functions.",
+      503,
+      "DATABASE_NOT_PERSISTENT"
+    );
+  }
+}
+
 export async function registerUserAccount(
   rawInput: unknown,
   meta?: { ipAddress?: string; userAgent?: string }
 ): Promise<{ user: AuthenticatedUser; sessionToken?: string }> {
+  assertPersistentAuthDatabase();
   const input = registerInputSchema.parse(rawInput);
   const normalizedEmail = input.email.toLowerCase();
 
@@ -255,6 +270,7 @@ export async function loginUserAccount(
   rawInput: unknown,
   meta?: { ipAddress?: string; userAgent?: string }
 ): Promise<{ user: AuthenticatedUser; sessionToken?: string }> {
+  assertPersistentAuthDatabase();
   const input = loginInputSchema.parse(rawInput);
   const normalizedEmail = input.email.toLowerCase();
 

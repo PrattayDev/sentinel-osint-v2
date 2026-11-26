@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { PGlite, type Transaction } from "@electric-sql/pglite";
-import { getEnv } from "@/lib/config/env";
+import { Pool, type PoolClient, type QueryResultRow } from "pg";
+import { getEnv, getRemotePostgresUrl } from "@/lib/config/env";
 import { logger } from "@/lib/logger";
 
 export interface SqlExecutor {
@@ -13,18 +14,23 @@ export interface SqlExecutor {
 }
 
 declare global {
-  // Preserve singleton across Next.js HMR reloads in dev mode
+  // Preserve singletons across Next.js HMR reloads in dev mode
   // eslint-disable-next-line no-var
   var __sentinelPglitePromise: Promise<PGlite> | undefined;
+  // eslint-disable-next-line no-var
+  var __sentinelPgPoolPromise: Promise<Pool> | undefined;
 }
 
-const MIGRATION_FILES = ["0001_initial_schema.sql", "0002_rls_policies.sql"];
+const MIGRATION_FILES = [
+  "0001_initial_schema.sql",
+  "0002_rls_policies.sql",
+  "0003_cloud_pg_compat.sql",
+];
 
-export async function createInitializedPglite(dataDir?: string): Promise<PGlite> {
-  const db = dataDir ? new PGlite(dataDir) : new PGlite();
-  await db.waitReady;
+const MIGRATION_LOCK_KEY = 842910472;
 
-  await db.exec(`
+async function applyPendingMigrations(executor: SqlExecutor): Promise<void> {
+  await executor.exec(`
     CREATE TABLE IF NOT EXISTS public._sentinel_migrations (
       filename text PRIMARY KEY,
       applied_at timestamptz NOT NULL DEFAULT NOW()
@@ -33,19 +39,108 @@ export async function createInitializedPglite(dataDir?: string): Promise<PGlite>
 
   const migrationsDir = path.join(process.cwd(), "supabase", "migrations");
   for (const file of MIGRATION_FILES) {
-    const existing = await db.query<{ filename: string }>(
+    const existing = await executor.query<{ filename: string }>(
       "SELECT filename FROM public._sentinel_migrations WHERE filename = $1",
       [file]
     );
     if (existing.rows.length === 0) {
       const fullPath = path.join(migrationsDir, file);
       const sql = fs.readFileSync(fullPath, "utf8");
-      await db.exec(sql);
-      await db.query("INSERT INTO public._sentinel_migrations (filename) VALUES ($1)", [file]);
+      await executor.exec(sql);
+      await executor.query(
+        "INSERT INTO public._sentinel_migrations (filename) VALUES ($1) ON CONFLICT (filename) DO NOTHING",
+        [file]
+      );
       logger.info("Applied PostgreSQL migration", { file });
     }
   }
+}
 
+function wrapPgliteTx(tx: Transaction | PGlite): SqlExecutor {
+  return {
+    query: async <T = Record<string, unknown>>(sql: string, params?: unknown[]) => {
+      const res = await tx.query<T>(sql, params);
+      return { rows: res.rows, affectedRows: res.affectedRows };
+    },
+    exec: async (sql: string) => {
+      await tx.exec(sql);
+    },
+  };
+}
+
+function wrapPgClient(client: PoolClient): SqlExecutor {
+  return {
+    query: async <T = Record<string, unknown>>(sql: string, params?: unknown[]) => {
+      const res = await client.query<T & QueryResultRow>(sql, params);
+      return { rows: res.rows, affectedRows: res.rowCount ?? 0 };
+    },
+    exec: async (sql: string) => {
+      await client.query(sql);
+    },
+  };
+}
+
+function isLocalPostgresConnection(connectionString: string): boolean {
+  try {
+    const parsed = new URL(connectionString);
+    const host = parsed.hostname.toLowerCase();
+    const sslMode = parsed.searchParams.get("sslmode")?.toLowerCase();
+    if (sslMode === "disable") return true;
+    return host === "localhost" || host === "127.0.0.1" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
+export async function getRemotePgPool(): Promise<Pool | null> {
+  const connectionString = getRemotePostgresUrl();
+  if (!connectionString) return null;
+
+  if (!global.__sentinelPgPoolPromise) {
+    global.__sentinelPgPoolPromise = (async () => {
+      const isLocal = isLocalPostgresConnection(connectionString);
+      const pool = new Pool({
+        connectionString,
+        ssl: isLocal ? false : { rejectUnauthorized: false },
+        max: process.env.VERCEL === "1" ? 5 : 10,
+        idleTimeoutMillis: 20_000,
+        connectionTimeoutMillis: 15_000,
+      });
+
+      pool.on("error", (err) => {
+        logger.error("Unexpected idle PostgreSQL pool error", { error: err.message });
+      });
+
+      const client = await pool.connect();
+      try {
+        // Advisory lock prevents concurrent serverless cold starts from racing migrations
+        await client.query("SELECT pg_advisory_lock($1)", [MIGRATION_LOCK_KEY]);
+        try {
+          await applyPendingMigrations(wrapPgClient(client));
+        } finally {
+          await client.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]).catch(() => undefined);
+        }
+      } catch (err) {
+        await pool.end().catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
+
+      return pool;
+    })().catch((err) => {
+      global.__sentinelPgPoolPromise = undefined;
+      throw err;
+    });
+  }
+
+  return global.__sentinelPgPoolPromise;
+}
+
+export async function createInitializedPglite(dataDir?: string): Promise<PGlite> {
+  const db = dataDir ? new PGlite(dataDir) : new PGlite();
+  await db.waitReady;
+  await applyPendingMigrations(wrapPgliteTx(db));
   return db;
 }
 
@@ -56,7 +151,7 @@ export async function getPgliteInstance(): Promise<PGlite> {
     if (env.NODE_ENV === "test" && !env.PGLITE_DATA_DIR) {
       targetDir = undefined; // Ephemeral in-memory PG16 for isolated fast tests
     } else if (process.env.VERCEL === "1" && !env.PGLITE_DATA_DIR) {
-      // Vercel serverless functions mount /var/task read-only; use writable /tmp or in-memory fallback
+      // Fallback only when DATABASE_URL is not configured on Vercel
       try {
         const tmpDir = path.join("/tmp", "sentinel-osint-pg");
         fs.mkdirSync(tmpDir, { recursive: true });
@@ -68,7 +163,10 @@ export async function getPgliteInstance(): Promise<PGlite> {
       targetDir = env.PGLITE_DATA_DIR || path.join(process.cwd(), ".data", "pg");
       fs.mkdirSync(targetDir, { recursive: true });
     }
-    global.__sentinelPglitePromise = createInitializedPglite(targetDir);
+    global.__sentinelPglitePromise = createInitializedPglite(targetDir).catch((err) => {
+      global.__sentinelPglitePromise = undefined;
+      throw err;
+    });
   }
   return global.__sentinelPglitePromise;
 }
@@ -82,16 +180,35 @@ export async function resetTestDatabase(): Promise<void> {
   await getPgliteInstance();
 }
 
-function wrapTx(tx: Transaction): SqlExecutor {
-  return {
-    query: async <T = Record<string, unknown>>(sql: string, params?: unknown[]) => {
-      const res = await tx.query<T>(sql, params);
-      return { rows: res.rows, affectedRows: res.affectedRows };
-    },
-    exec: async (sql: string) => {
-      await tx.exec(sql);
-    },
-  };
+export async function closeDatabaseConnections(): Promise<void> {
+  if (global.__sentinelPgPoolPromise) {
+    const pool = await global.__sentinelPgPoolPromise;
+    await pool.end();
+    global.__sentinelPgPoolPromise = undefined;
+  }
+  if (global.__sentinelPglitePromise) {
+    const db = await global.__sentinelPglitePromise;
+    await db.close();
+    global.__sentinelPglitePromise = undefined;
+  }
+}
+
+async function runInPgTransaction<R>(
+  pool: Pool,
+  fn: (tx: SqlExecutor) => Promise<R>
+): Promise<R> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await fn(wrapPgClient(client));
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 /**
@@ -106,11 +223,23 @@ export async function withUserRls<R>(
   if (!userId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId)) {
     throw new Error("Invalid authenticated user UUID for RLS context");
   }
+
+  if (!overrideDb) {
+    const pool = await getRemotePgPool();
+    if (pool) {
+      return runInPgTransaction(pool, async (tx) => {
+        await tx.query("SELECT set_config('request.jwt.claim.sub', $1, true)", [userId]);
+        await tx.exec("SET LOCAL ROLE authenticated");
+        return fn(tx);
+      });
+    }
+  }
+
   const db = overrideDb ?? (await getPgliteInstance());
   return db.transaction(async (tx) => {
     await tx.query("SELECT set_config('request.jwt.claim.sub', $1, true)", [userId]);
     await tx.exec("SET LOCAL ROLE authenticated");
-    return fn(wrapTx(tx));
+    return fn(wrapPgliteTx(tx));
   });
 }
 
@@ -122,11 +251,22 @@ export async function withAnonRls<R>(
   fn: (tx: SqlExecutor) => Promise<R>,
   overrideDb?: PGlite
 ): Promise<R> {
+  if (!overrideDb) {
+    const pool = await getRemotePgPool();
+    if (pool) {
+      return runInPgTransaction(pool, async (tx) => {
+        await tx.query("SELECT set_config('request.jwt.claim.sub', '', true)");
+        await tx.exec("SET LOCAL ROLE anon");
+        return fn(tx);
+      });
+    }
+  }
+
   const db = overrideDb ?? (await getPgliteInstance());
   return db.transaction(async (tx) => {
     await tx.query("SELECT set_config('request.jwt.claim.sub', '', true)");
     await tx.exec("SET LOCAL ROLE anon");
-    return fn(wrapTx(tx));
+    return fn(wrapPgliteTx(tx));
   });
 }
 
@@ -139,8 +279,15 @@ export async function withServiceRoleDb<R>(
   fn: (tx: SqlExecutor) => Promise<R>,
   overrideDb?: PGlite
 ): Promise<R> {
+  if (!overrideDb) {
+    const pool = await getRemotePgPool();
+    if (pool) {
+      return runInPgTransaction(pool, fn);
+    }
+  }
+
   const db = overrideDb ?? (await getPgliteInstance());
   return db.transaction(async (tx) => {
-    return fn(wrapTx(tx));
+    return fn(wrapPgliteTx(tx));
   });
 }

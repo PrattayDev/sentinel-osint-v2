@@ -37,8 +37,15 @@ BEGIN
 END
 $$;
 
-GRANT USAGE ON SCHEMA auth TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated;
+DO $$
+BEGIN
+  GRANT USAGE ON SCHEMA auth TO anon, authenticated;
+  GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated;
+EXCEPTION
+  WHEN insufficient_privilege THEN
+    NULL;
+END
+$$;
 
 -- Updated-at trigger helper
 CREATE OR REPLACE FUNCTION public.set_updated_at()

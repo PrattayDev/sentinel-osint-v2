@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  serverExternalPackages: ["@electric-sql/pglite", "sharp", "tesseract.js"],
+  serverExternalPackages: ["@electric-sql/pglite", "pg", "sharp", "tesseract.js"],
   outputFileTracingIncludes: {
     "/**": ["./supabase/migrations/**/*"],
   },

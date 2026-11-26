@@ -11,6 +11,10 @@ const envSchema = z.object({
   NEXT_PUBLIC_SUPABASE_ANON_KEY: z.string().optional(),
   SUPABASE_SERVICE_ROLE_KEY: z.string().optional(),
   DATABASE_URL: z.string().optional(),
+  DATABASE_URL_POOLED: z.string().optional(),
+  POSTGRES_URL: z.string().optional(),
+  POSTGRES_PRISMA_URL: z.string().optional(),
+  POSTGRES_URL_NON_POOLING: z.string().optional(),
   PGLITE_DATA_DIR: z.string().optional(),
 
   // Redis Queue / Rate Limiter
@@ -117,11 +121,45 @@ export function isAiConfigured(): boolean {
   return Boolean(nonEmpty(env.AI_API_KEY));
 }
 
+export function getRemotePostgresUrl(): string | undefined {
+  const env = getEnv();
+  if (env.NODE_ENV === "test") {
+    return undefined;
+  }
+  const candidates = [
+    env.DATABASE_URL_POOLED,
+    env.DATABASE_URL,
+    env.POSTGRES_PRISMA_URL,
+    env.POSTGRES_URL,
+    env.POSTGRES_URL_NON_POOLING,
+  ];
+  for (const val of candidates) {
+    const cleaned = nonEmpty(val);
+    if (cleaned && /^postgres(ql)?:\/\//i.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  return undefined;
+}
+
+export function isRemotePostgresConfigured(): boolean {
+  return Boolean(getRemotePostgresUrl());
+}
+
 export function getRuntimeSummary() {
   const env = getEnv();
+  const hasRemotePg = isRemotePostgresConfigured();
+  const databaseBackend = isSupabaseConfigured()
+    ? ("supabase" as const)
+    : hasRemotePg
+      ? ("remote_postgres" as const)
+      : process.env.VERCEL === "1"
+        ? ("ephemeral_pglite_vercel" as const)
+        : ("local_postgres_pglite" as const);
   return {
     nodeEnv: env.NODE_ENV,
-    databaseBackend: isSupabaseConfigured() ? ("supabase" as const) : ("local_postgres_pglite" as const),
+    databaseBackend,
+    persistentDatabase: hasRemotePg || process.env.VERCEL !== "1",
     workerMode: isRedisConfigured() ? ("redis_worker" as const) : ("inline_bounded" as const),
     aiAvailable: isAiConfigured(),
   };

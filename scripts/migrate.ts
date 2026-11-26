@@ -1,16 +1,18 @@
-import { getPgliteInstance } from "../src/lib/db";
+import { closeDatabaseConnections, withServiceRoleDb } from "../src/lib/db";
 import { logger } from "../src/lib/logger";
 
 async function main() {
-  const db = await getPgliteInstance();
-  const res = await db.query<{ filename: string; applied_at: string }>(
-    "SELECT filename, applied_at FROM public._sentinel_migrations ORDER BY applied_at ASC"
-  );
-  logger.info("Database migrations verified", {
-    count: res.rows.length,
-    migrations: res.rows,
+  const rows = await withServiceRoleDb(async (tx) => {
+    const res = await tx.query<{ filename: string; applied_at: string }>(
+      "SELECT filename, applied_at FROM public._sentinel_migrations ORDER BY applied_at ASC"
+    );
+    return res.rows;
   });
-  await db.close();
+  logger.info("Database migrations verified", {
+    count: rows.length,
+    migrations: rows,
+  });
+  await closeDatabaseConnections();
 }
 
 main().catch((err) => {

@@ -1,11 +1,9 @@
 "use client";
 
 import React, { useState } from "react";
-import { useRouter } from "next/navigation";
 import { Shield, Lock, KeyRound, Eye, EyeOff, Wand2, AlertTriangle, CheckCircle2 } from "lucide-react";
 
 export default function AuthPortalPage() {
-  const router = useRouter();
   const [tab, setTab] = useState<"login" | "register" | "reset">("login");
 
   // Login state
@@ -65,8 +63,7 @@ export default function AuthPortalPage() {
         setErrorMsg(data.error || "Authentication failed");
         return;
       }
-      router.push("/");
-      router.refresh();
+      window.location.assign("/");
     } catch (err) {
       setErrorMsg((err as Error).message);
     } finally {
@@ -95,8 +92,7 @@ export default function AuthPortalPage() {
         setErrorMsg(data.error || "Registration failed");
         return;
       }
-      router.push("/");
-      router.refresh();
+      window.location.assign("/");
     } catch (err) {
       setErrorMsg((err as Error).message);
     } finally {
