@@ -40,6 +40,10 @@ const envSchema = z.object({
   EXIFTOOL_PATH: z.string().optional(),
   TESSERACT_PATH: z.string().optional(),
 
+  // Email Delivery (Resend)
+  RESEND_API_KEY: z.string().optional(),
+  EMAIL_FROM: z.string().optional(),
+
   // Optional AI Layer
   AI_API_KEY: z.string().optional(),
   AI_BASE_URL: z.string().optional(),
@@ -116,6 +120,11 @@ export function isRedisConfigured(): boolean {
   return Boolean(nonEmpty(env.REDIS_URL));
 }
 
+export function isResendConfigured(): boolean {
+  const env = getEnv();
+  return Boolean(nonEmpty(env.RESEND_API_KEY));
+}
+
 export function isAiConfigured(): boolean {
   const env = getEnv();
   return Boolean(nonEmpty(env.AI_API_KEY));
@@ -156,10 +165,16 @@ export function getRuntimeSummary() {
       : process.env.VERCEL === "1"
         ? ("ephemeral_pglite_vercel" as const)
         : ("local_postgres_pglite" as const);
+  const emailDelivery = isSupabaseConfigured()
+    ? ("supabase" as const)
+    : isResendConfigured()
+      ? ("resend" as const)
+      : ("not_configured" as const);
   return {
     nodeEnv: env.NODE_ENV,
     databaseBackend,
     persistentDatabase: hasRemotePg || process.env.VERCEL !== "1",
+    emailDelivery,
     workerMode: isRedisConfigured() ? ("redis_worker" as const) : ("inline_bounded" as const),
     aiAvailable: isAiConfigured(),
   };

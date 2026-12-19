@@ -2,7 +2,13 @@ import { cookies } from "next/headers";
 import { z } from "zod";
 import { withServiceRoleDb, withUserRls } from "@/lib/db";
 import { createSupabaseServerClient } from "@/lib/db/supabase";
-import { isSupabaseConfigured, isRemotePostgresConfigured, getEnv } from "@/lib/config/env";
+import {
+  isSupabaseConfigured,
+  isRemotePostgresConfigured,
+  isResendConfigured,
+  getEnv,
+} from "@/lib/config/env";
+import { EmailDeliveryError, sendPasswordResetEmail } from "@/lib/email/resend";
 import {
   hashPassword,
   verifyPassword,
@@ -609,15 +615,27 @@ export async function clearSessionCookieOnResponse(): Promise<void> {
 
 export async function requestPasswordResetToken(email: string): Promise<{
   issued: boolean;
+  emailSent?: boolean;
   localDevResetToken?: string;
 }> {
+  assertPersistentAuthDatabase();
   const normalized = email.trim().toLowerCase();
   if (isSupabaseConfigured()) {
     const supabase = await createSupabaseServerClient();
     if (supabase) {
       await supabase.auth.resetPasswordForEmail(normalized);
     }
-    return { issued: true };
+    return { issued: true, emailSent: true };
+  }
+
+  const env = getEnv();
+  const resendReady = isResendConfigured();
+  if (env.NODE_ENV === "production" && !resendReady) {
+    throw new AuthError(
+      "Password reset email delivery is not configured yet (RESEND_API_KEY is missing in server environment variables).",
+      503,
+      "EMAIL_NOT_CONFIGURED"
+    );
   }
 
   const rawResetToken = generateOpaqueToken(24);
@@ -639,10 +657,26 @@ export async function requestPasswordResetToken(email: string): Promise<{
     return true;
   });
 
-  const env = getEnv();
+  if (updated && resendReady) {
+    try {
+      await sendPasswordResetEmail({
+        to: normalized,
+        resetToken: rawResetToken,
+        expiresMinutes: 30,
+      });
+    } catch (err) {
+      if (err instanceof EmailDeliveryError) {
+        throw new AuthError(err.message, err.statusCode, "EMAIL_DELIVERY_FAILED");
+      }
+      throw new AuthError("Failed to deliver password reset email.", 502, "EMAIL_DELIVERY_FAILED");
+    }
+    return { issued: true, emailSent: true };
+  }
+
   return {
     issued: true,
-    // Only returned in test/dev when SMTP is not configured; never exposed in production
+    emailSent: false,
+    // Only returned in test/dev when email delivery is not configured; never exposed in production
     ...(updated && env.NODE_ENV !== "production" ? { localDevResetToken: rawResetToken } : {}),
   };
 }

@@ -1,9 +1,10 @@
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, vi } from "vitest";
 import { AppError, handleApiError } from "@/lib/api-helpers";
 import { combineAbortSignals, toSafeIsoTimestamp } from "@/lib/utils";
 import { detectTargetType } from "@/lib/providers/validators";
 import { resetTestDatabase, withServiceRoleDb } from "@/lib/db";
-import { registerUserAccount, loginUserAccount } from "@/lib/auth/session";
+import { registerUserAccount, loginUserAccount, requestPasswordResetToken } from "@/lib/auth/session";
+import { sendPasswordResetEmail } from "@/lib/email/resend";
 import { executeUniversalInvestigation, rerunInvestigation } from "@/lib/engine/orchestrator";
 import type { OsintProvider } from "@/lib/providers/types";
 
@@ -205,6 +206,83 @@ describe("Bug Regression Suite — Error Handling, Signals, Validators, Auth & E
       await expect(
         rerunInvestigation(user.id, "00000000-0000-4000-8000-000000000000")
       ).rejects.toMatchObject({ statusCode: 404, code: "NOT_FOUND" });
+    });
+
+    it("fails honestly in production when RESEND_API_KEY is unset and dispatches Resend reset emails when configured", async () => {
+      await registerUserAccount({
+        email: "resend-check@sentinel.local",
+        fullName: "Resend Analyst",
+        password: "StrongPassword99!",
+        acceptEthicalUse: true,
+      });
+
+      const prevEnv = process.env.NODE_ENV;
+      const prevSecret = process.env.SESSION_SECRET;
+      const prevResend = process.env.RESEND_API_KEY;
+      const prevFrom = process.env.EMAIL_FROM;
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+      try {
+        (process.env as Record<string, string | undefined>).NODE_ENV = "production";
+        process.env.SESSION_SECRET = "a".repeat(64);
+        delete process.env.RESEND_API_KEY;
+
+        await expect(
+          requestPasswordResetToken("resend-check@sentinel.local")
+        ).rejects.toMatchObject({ statusCode: 503, code: "EMAIL_NOT_CONFIGURED" });
+
+        process.env.RESEND_API_KEY = "re_test_123456789";
+        process.env.EMAIL_FROM = "Sentinel OSINT <security@example.com>";
+        fetchSpy.mockResolvedValueOnce(
+          new Response(JSON.stringify({ id: "email_123" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+
+        const res = await requestPasswordResetToken("resend-check@sentinel.local");
+        expect(res.issued).toBe(true);
+        expect(res.emailSent).toBe(true);
+        expect(res.localDevResetToken).toBeUndefined();
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        const [url, init] = fetchSpy.mock.calls[0];
+        expect(url).toBe("https://api.resend.com/emails");
+        expect((init?.headers as Record<string, string>).Authorization).toBe("Bearer re_test_123456789");
+        const sentPayload = JSON.parse(String(init?.body));
+        expect(sentPayload.from).toBe("Sentinel OSINT <security@example.com>");
+        expect(sentPayload.to).toEqual(["resend-check@sentinel.local"]);
+        expect(sentPayload.html).toContain("/login?tab=reset&amp;token=");
+      } finally {
+        fetchSpy.mockRestore();
+        (process.env as Record<string, string | undefined>).NODE_ENV = prevEnv;
+        if (prevSecret === undefined) delete process.env.SESSION_SECRET;
+        else process.env.SESSION_SECRET = prevSecret;
+        if (prevResend === undefined) delete process.env.RESEND_API_KEY;
+        else process.env.RESEND_API_KEY = prevResend;
+        if (prevFrom === undefined) delete process.env.EMAIL_FROM;
+        else process.env.EMAIL_FROM = prevFrom;
+      }
+    });
+
+    it("throws EmailDeliveryError when Resend rejects an email", async () => {
+      const prevResend = process.env.RESEND_API_KEY;
+      const fetchSpy = vi.spyOn(globalThis, "fetch");
+      try {
+        process.env.RESEND_API_KEY = "re_test_bad";
+        fetchSpy.mockResolvedValueOnce(
+          new Response(JSON.stringify({ message: "Domain not verified" }), {
+            status: 403,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+        await expect(
+          sendPasswordResetEmail({ to: "user@example.com", resetToken: "tok_123" })
+        ).rejects.toThrow("Domain not verified");
+      } finally {
+        fetchSpy.mockRestore();
+        if (prevResend === undefined) delete process.env.RESEND_API_KEY;
+        else process.env.RESEND_API_KEY = prevResend;
+      }
     });
   });
 });

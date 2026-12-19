@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Shield, Lock, KeyRound, Eye, EyeOff, Wand2, AlertTriangle, CheckCircle2 } from "lucide-react";
 
 export default function AuthPortalPage() {
@@ -27,6 +27,21 @@ export default function AuthPortalPage() {
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const urlTab = params.get("tab");
+    const urlToken = params.get("token");
+    if (urlTab === "reset" || urlToken) {
+      setTab("reset");
+    }
+    if (urlToken) {
+      setResetToken(urlToken);
+      setInfoMsg("Reset token loaded from email link. Enter your new password below.");
+      // Strip the one-time token from the URL bar so it does not linger in browser history
+      window.history.replaceState(null, "", "/login");
+    }
+  }, []);
 
   function generateStrongPassword() {
     const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*";
