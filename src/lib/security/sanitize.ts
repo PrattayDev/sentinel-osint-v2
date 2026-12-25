@@ -2,6 +2,46 @@
  * Untrusted Provider Content Sanitization & URL Canonicalization
  */
 
+// These use indexOf instead of patterns like /<[^>]+>/g, which take quadratic time on input such
+// as a long run of "<": one hostile page title could block the server for minutes.
+
+/** Removes <name ...>...</name> blocks, including their content. */
+function stripBlocks(text: string, name: "script" | "style"): string {
+  const open = new RegExp(`<${name}`, "gi");
+  const close = new RegExp(`</${name}>`, "gi");
+  let result = "";
+  let position = 0;
+  for (;;) {
+    open.lastIndex = position;
+    const start = open.exec(text);
+    if (!start) break;
+    const tagEnd = text.indexOf(">", open.lastIndex);
+    if (tagEnd === -1) break;
+    close.lastIndex = tagEnd + 1;
+    if (!close.exec(text)) break;
+    result += text.slice(position, start.index);
+    position = close.lastIndex;
+  }
+  return result + text.slice(position);
+}
+
+function stripTags(text: string): string {
+  let result = "";
+  let position = 0;
+  for (;;) {
+    const start = text.indexOf("<", position);
+    const end = start === -1 ? -1 : text.indexOf(">", start + 1);
+    if (end === -1) return result + text.slice(position);
+    if (end === start + 1) {
+      result += text.slice(position, end); // "<>" is not a tag
+      position = end;
+    } else {
+      result += text.slice(position, start);
+      position = end + 1;
+    }
+  }
+}
+
 export function sanitizeUntrustedText(input: unknown, maxLength = 4096): string {
   if (input === null || input === undefined) return "";
   const raw = String(input);
@@ -10,10 +50,9 @@ export function sanitizeUntrustedText(input: unknown, maxLength = 4096): string 
   const withoutControls = raw.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "");
 
   // Strip script/style blocks and HTML tags from untrusted provider strings
-  const withoutScripts = withoutControls
-    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, "")
-    .replace(/<style[\s\S]*?>[\s\S]*?<\/style>/gi, "")
-    .replace(/<[^>]+>/g, "");
+  const withoutScripts = stripTags(
+    stripBlocks(stripBlocks(withoutControls, "script"), "style")
+  );
 
   const trimmed = withoutScripts.trim();
   return trimmed.length > maxLength ? `${trimmed.slice(0, maxLength)}…` : trimmed;

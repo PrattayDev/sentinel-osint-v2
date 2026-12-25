@@ -15,9 +15,7 @@ export async function POST(req: NextRequest) {
       .object({
         investigationId: z.string().uuid(),
         explicitAnalystConsent: z.literal(true, {
-          errorMap: () => ({
-            message: "Explicit analyst consent is required for optional AI interpretation.",
-          }),
+          error: "Explicit analyst consent is required for optional AI interpretation.",
         }),
       })
       .parse(await req.json());

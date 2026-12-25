@@ -87,8 +87,8 @@ Inspected via normal permitted HTTP GET on `2026-10-29` (`https://osint.hackunde
 | WEB-07 | Phishing reputation | P1 | `built`, needs key | `google-safe-browsing` | Yes (`GOOGLE_SAFE_BROWSING_API_KEY`) | Free non-commercial / Paid | Requires `GOOGLE_SAFE_BROWSING_API_KEY`. |
 | WEB-08 | Public website snapshots | P2 | `built` | `wayback-archive` | No | Free | Links to existing Internet Archive captures. Sentinel does not take its own snapshots. |
 | WEB-09 | Wayback availability | P1 | `built` | `wayback-archive` | No | Free | Queries `archive.org/wayback/available`. |
-| WEB-10 | Public page title and description | P1 | `built` | `safe-http` | No | Free | Sanitized via `cheerio` + `sanitizeUntrustedText`. |
-| WEB-11 | Authorized website technology analysis | P1 | `built` | `safe-http` | No | Free | Passive header & HTML meta fingerprinting only. |
+| WEB-10 | Public page title and description | P1 | `tested` | `safe-http` | No | Free | Reads tags without building a page tree, so hostile pages cannot slow it down. |
+| WEB-11 | Authorized website technology analysis | P1 | `tested` | `safe-http` | No | Free | Passive header & HTML meta fingerprinting only. |
 | WEB-12 | Public search indexing evidence | P2 | `built`, needs key | `brave-search` | Yes (`BRAVE_SEARCH_API_KEY`) | Free credit / Paid | Uses official Brave Search API; zero search-engine scraping. |
 
 ### 5.5 Social and Username OSINT
@@ -125,7 +125,7 @@ Inspected via normal permitted HTTP GET on `2026-10-29` (`https://osint.hackunde
 | IMG-03 | Perceptual image hashing | P2 | `tested` | `local-media-forensics` | No | Free (`sharp` 64-bit `dHash`) | Computes 64-bit gradient `dHash` with pixel-limit bomb protection. |
 | IMG-04 | OCR of authorized uploads | P2 | `built` | `local-media-forensics` | No | Free (`tesseract.js`) | Opt-in, with a 15 second limit. Downloads language data on first use. |
 | IMG-05 | PDF metadata inspection | P1 | `tested` | `local-media-forensics` | No | Free (`pdf-lib`) | Inspects PDF metadata & flags `/JavaScript`/`/OpenAction` tokens without executing scripts. |
-| IMG-06 | Document metadata inspection | P1 | `tested` | `local-media-forensics` | No | Free (`jszip` + `cheerio`) | Parses `.docx`/`.xlsx`/`.pptx` XML metadata with 512 KiB zip-bomb cap; rejects `.docm` macros. |
+| IMG-06 | Document metadata inspection | P1 | `tested` | `local-media-forensics` | No | Free (`jszip` + `htmlparser2`) | Parses `.docx`/`.xlsx`/`.pptx` XML metadata with 512 KiB zip-bomb cap; rejects `.docm` macros. |
 | IMG-07 | Reverse image search workflow | P1 | `built` | `reverse-image-workflow` | No | Free | Never silently uploads private files externally; provides analyst-controlled workflow. |
 | IMG-08 | Image source research | P2 | `planned` | None | N/A | N/A | Not built. The web search adapter does not accept images. |
 | IMG-09 | Evidence geolocation metadata | P2 | `tested` | `local-media-forensics` | No | Free | **Redacted by default**; requires >=5-char justification + writes `audit_events` row on reveal. |
