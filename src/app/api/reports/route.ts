@@ -30,7 +30,7 @@ export async function GET() {
 export async function POST(req: NextRequest) {
   try {
     const user = await requireServerSession();
-    const limited = enforceApiRateLimit(
+    const limited = await enforceApiRateLimit(
       `report:export:${user.id}`,
       RATE_LIMIT_PROFILES.reportExport
     );

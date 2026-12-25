@@ -68,7 +68,7 @@ export async function POST(
     }
 
     // Re-runs cost the same as new investigations, so they share one bucket
-    const limited = enforceApiRateLimit(
+    const limited = await enforceApiRateLimit(
       `inv:create:${user.id}`,
       RATE_LIMIT_PROFILES.createInvestigation
     );

@@ -17,7 +17,7 @@ Sentinel OSINT is designed for **zero-mock transparency**:
 | `NEXT_PUBLIC_SUPABASE_URL` | Recommended | Supabase project URL for cloud PostgreSQL + Supabase Auth. |
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Recommended | Supabase anonymous public JWT key (enforced by PostgreSQL RLS). |
 | `SUPABASE_SERVICE_ROLE_KEY` | Server-only | Supabase service-role key for server-verified worker state updates. Never expose client-side. |
-| `REDIS_URL` | Optional | Redis connection URI (`redis://` or `rediss://`) enabling asynchronous job queueing via `worker/index.ts` and distributed rate limiting. |
+| `REDIS_URL` | Optional | Redis connection URI (`redis://` or `rediss://`) read by `worker/index.ts`. Rate limits do not need it: they are shared through PostgreSQL. |
 
 ---
 

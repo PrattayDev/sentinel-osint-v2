@@ -6,7 +6,7 @@ import { RATE_LIMIT_PROFILES } from "@/lib/security/rate-limiter";
 export async function POST(req: NextRequest) {
   try {
     const ip = getClientIp(req);
-    const limited = enforceApiRateLimit(`auth:register:${ip}`, RATE_LIMIT_PROFILES.authAttempt);
+    const limited = await enforceApiRateLimit(`auth:register:${ip}`, RATE_LIMIT_PROFILES.authAttempt);
     if (limited) return limited;
 
     const body = await req.json();

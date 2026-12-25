@@ -8,7 +8,7 @@ import { RATE_LIMIT_PROFILES } from "@/lib/security/rate-limiter";
 export async function POST(req: NextRequest) {
   try {
     const user = await requireServerSession();
-    const limited = enforceApiRateLimit(`ai:sum:${user.id}`, RATE_LIMIT_PROFILES.aiSummary);
+    const limited = await enforceApiRateLimit(`ai:sum:${user.id}`, RATE_LIMIT_PROFILES.aiSummary);
     if (limited) return limited;
 
     const { investigationId, explicitAnalystConsent } = z
