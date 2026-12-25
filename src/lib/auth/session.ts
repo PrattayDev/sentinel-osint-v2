@@ -71,7 +71,7 @@ export const registerInputSchema = z.object({
 export const loginInputSchema = z.object({
   email: z.string().trim().email().max(254),
   password: z.string().min(1).max(128),
-  totpCode: z.string().trim().optional(),
+  totpCode: z.string().trim().max(40).optional(), // authenticator or recovery code
 });
 
 async function ensureProfileAndWorkspaceForUser(params: {
@@ -298,13 +298,50 @@ async function recordFailedAttempt(
   return { attempts: row?.failed_login_attempts ?? 0, locked: Boolean(row?.locked) };
 }
 
+const RECOVERY_CODE_COUNT = 10;
+
+/** Accepts any case, spacing or dashes, and 0/1 misread for O/I (codes never contain digits 0 or 1). Returns null if the input is not shaped like a recovery code. */
+function hashRecoveryCode(input: string): string | null {
+  const normalized = input
+    .replace(/[\s-]/g, "")
+    .toUpperCase()
+    .replace(/0/g, "O")
+    .replace(/1/g, "I");
+  return /^[A-Z2-7]{16}$/.test(normalized) ? sha256Hex(normalized) : null;
+}
+
+/** Replaces all of a user's recovery codes. The plain codes are only ever returned here. */
+async function issueRecoveryCodes(tx: SqlExecutor, userId: string): Promise<string[]> {
+  // 80 random bits each, so a plain hash is enough: they cannot be guessed offline
+  const codes = Array.from({ length: RECOVERY_CODE_COUNT }, () =>
+    generateTotpSecret(10).match(/.{4}/g)!.join("-")
+  );
+  await tx.query("DELETE FROM public.local_auth_recovery_codes WHERE user_id = $1", [userId]);
+  await tx.query(
+    `INSERT INTO public.local_auth_recovery_codes (user_id, code_hash)
+     SELECT $1::uuid, unnest($2::text[])`,
+    [userId, codes.map(hashRecoveryCode)]
+  );
+  return codes;
+}
+
+export async function countRemainingRecoveryCodes(userId: string): Promise<number> {
+  return withServiceRoleDb(async (tx) => {
+    const res = await tx.query<{ n: number }>(
+      "SELECT COUNT(*)::int AS n FROM public.local_auth_recovery_codes WHERE user_id = $1",
+      [userId]
+    );
+    return res.rows[0].n;
+  });
+}
+
 type FactorCheck =
-  | { outcome: "ok" }
+  | { outcome: "ok"; usedRecoveryCode: boolean }
   | { outcome: "locked" | "mfa_required" | "not_available" }
   | { outcome: "invalid_password" | "invalid_mfa"; attempts: number; locked: boolean };
 
 /**
- * Checks a password and/or MFA code under a row lock, so parallel guesses are counted one by one
+ * Checks a password and/or MFA code (authenticator or recovery) under a row lock, so parallel guesses are counted one by one
  * and an accepted code cannot be reused. Returns failures instead of throwing, because throwing
  * would roll back the failure count. `onSuccess` runs in the same transaction.
  */
@@ -341,9 +378,20 @@ async function checkAuthFactors(
       return { outcome: "invalid_password", ...(await recordFailedAttempt(tx, userId)) };
     }
 
+    const recoveryHash = input.totpCode ? hashRecoveryCode(input.totpCode) : null;
+    let usedRecoveryCode = false;
     if (row.mfa_enabled && row.totp_secret_encrypted) {
       if (!input.totpCode) return { outcome: "mfa_required" };
-      const step = matchTotpStep(decryptServerSecret(row.totp_secret_encrypted), input.totpCode);
+      if (recoveryHash) {
+        const used = await tx.query(
+          "DELETE FROM public.local_auth_recovery_codes WHERE user_id = $1 AND code_hash = $2 RETURNING user_id",
+          [userId, recoveryHash]
+        );
+        usedRecoveryCode = used.rows.length > 0;
+      }
+    }
+    if (row.mfa_enabled && row.totp_secret_encrypted && !usedRecoveryCode) {
+      const step = matchTotpStep(decryptServerSecret(row.totp_secret_encrypted), input.totpCode ?? "");
       if (step === null || (row.totp_last_used_step !== null && step <= row.totp_last_used_step)) {
         return { outcome: "invalid_mfa", ...(await recordFailedAttempt(tx, userId)) };
       }
@@ -360,7 +408,17 @@ async function checkAuthFactors(
       [userId]
     );
     await onSuccess?.(tx);
-    return { outcome: "ok" };
+    return { outcome: "ok", usedRecoveryCode };
+  });
+}
+
+async function recordRecoveryCodeUse(userId: string, ipAddress?: string): Promise<void> {
+  await recordAuditEvent({
+    actorId: userId,
+    action: "auth.recovery_code_used",
+    resourceType: "profile",
+    resourceId: userId,
+    ipAddress,
   });
 }
 
@@ -519,6 +577,7 @@ export async function loginUserAccount(
         "INVALID_MFA"
       );
     }
+    if (check.usedRecoveryCode) await recordRecoveryCodeUse(accountData.id, meta?.ipAddress);
   }
 
   const rawToken = generateOpaqueToken(32);
@@ -824,27 +883,27 @@ export async function completePasswordReset(
   });
 }
 
+export const mfaChangeSchema = z.object({
+  password: z.string().min(1).max(128),
+  /** Authenticator or recovery code. Required when MFA is on. */
+  currentCode: z.string().trim().max(40).optional(),
+});
+export type MfaChangeInput = z.infer<typeof mfaChangeSchema>;
+
 /**
- * Starts enrolling (or replacing) an authenticator. Requires the password, plus a current code
- * when MFA is already on. The active secret is unchanged until the new one is confirmed.
+ * Runs an MFA change only after checking the password, plus an authenticator or recovery code
+ * when MFA is on. A session alone is never enough to change MFA.
  */
-export async function enrollUserTotpMfa(
+async function withMfaChangeAllowed(
   userId: string,
-  email: string,
-  input: { password: string; currentCode?: string },
-  meta?: { ipAddress?: string }
-) {
-  const secret = generateTotpSecret(20);
-  const encrypted = encryptServerSecret(secret);
+  input: MfaChangeInput,
+  meta: { ipAddress?: string } | undefined,
+  change: (tx: SqlExecutor) => Promise<void>
+): Promise<void> {
   const check = await checkAuthFactors(
     userId,
     { password: input.password, totpCode: input.currentCode },
-    async (tx) => {
-      await tx.query(
-        "UPDATE public.local_auth_credentials SET pending_totp_secret_encrypted = $1, updated_at = NOW() WHERE user_id = $2",
-        [encrypted, userId]
-      );
-    }
+    change
   );
 
   if (check.outcome === "invalid_password" || check.outcome === "invalid_mfa") {
@@ -859,26 +918,105 @@ export async function enrollUserTotpMfa(
   }
   switch (check.outcome) {
     case "ok":
-      break;
+      if (check.usedRecoveryCode) await recordRecoveryCodeUse(userId, meta?.ipAddress);
+      return;
     case "locked":
       throw accountLockedError();
     case "invalid_password":
       throw new AuthError("Incorrect password.", 403, "INVALID_PASSWORD");
     case "mfa_required":
       throw new AuthError(
-        "Enter a code from your current authenticator to replace it.",
+        "Enter a code from your authenticator, or a recovery code, to change MFA.",
         403,
         "MFA_REQUIRED"
       );
     case "invalid_mfa":
       throw new AuthError(
-        "Invalid or already used code from your current authenticator. Wait for a new code and try again.",
+        "Invalid or already used code. Wait for a new authenticator code, or use another recovery code.",
         403,
         "INVALID_MFA"
       );
     case "not_available":
-      throw new AuthError("MFA enrollment is not available for this account.", 400, "MFA_NOT_AVAILABLE");
+      throw new AuthError("MFA is not available for this account.", 400, "MFA_NOT_AVAILABLE");
   }
+}
+
+async function assertMfaEnabled(tx: SqlExecutor, userId: string): Promise<void> {
+  const res = await tx.query<{ mfa_enabled: boolean }>(
+    "SELECT mfa_enabled FROM public.profiles WHERE id = $1",
+    [userId]
+  );
+  if (!res.rows[0]?.mfa_enabled) {
+    throw new AuthError("MFA is not turned on for this account.", 400, "MFA_NOT_ENABLED");
+  }
+}
+
+/** Turns MFA off and removes the authenticator and all recovery codes. */
+export async function disableTotpMfa(
+  userId: string,
+  input: MfaChangeInput,
+  meta?: { ipAddress?: string }
+): Promise<void> {
+  await withMfaChangeAllowed(userId, input, meta, async (tx) => {
+    await assertMfaEnabled(tx, userId);
+    await tx.query("UPDATE public.profiles SET mfa_enabled = false WHERE id = $1", [userId]);
+    await tx.query(
+      `UPDATE public.local_auth_credentials
+       SET totp_secret_encrypted = NULL, pending_totp_secret_encrypted = NULL,
+           totp_last_used_step = NULL, updated_at = NOW()
+       WHERE user_id = $1`,
+      [userId]
+    );
+    await tx.query("DELETE FROM public.local_auth_recovery_codes WHERE user_id = $1", [userId]);
+  });
+  await recordAuditEvent({
+    actorId: userId,
+    action: "auth.mfa_disabled",
+    resourceType: "profile",
+    resourceId: userId,
+    ipAddress: meta?.ipAddress,
+  });
+}
+
+/** Replaces all recovery codes with a new set. */
+export async function regenerateRecoveryCodes(
+  userId: string,
+  input: MfaChangeInput,
+  meta?: { ipAddress?: string }
+): Promise<string[]> {
+  let codes: string[] = [];
+  await withMfaChangeAllowed(userId, input, meta, async (tx) => {
+    await assertMfaEnabled(tx, userId);
+    codes = await issueRecoveryCodes(tx, userId);
+  });
+  await recordAuditEvent({
+    actorId: userId,
+    action: "auth.recovery_codes_regenerated",
+    resourceType: "profile",
+    resourceId: userId,
+    ipAddress: meta?.ipAddress,
+  });
+  return codes;
+}
+
+/**
+ * Starts enrolling (or replacing) an authenticator. The active secret and recovery codes are
+ * unchanged until the new authenticator is confirmed.
+ */
+export async function enrollUserTotpMfa(
+  userId: string,
+  email: string,
+  input: MfaChangeInput,
+  meta?: { ipAddress?: string }
+) {
+  const secret = generateTotpSecret(20);
+  const encrypted = encryptServerSecret(secret);
+  await withMfaChangeAllowed(userId, input, meta, async (tx) => {
+    await tx.query(
+      "UPDATE public.local_auth_credentials SET pending_totp_secret_encrypted = $1, updated_at = NOW() WHERE user_id = $2",
+      [encrypted, userId]
+    );
+  });
 
   return {
     secret,
@@ -886,8 +1024,9 @@ export async function enrollUserTotpMfa(
   };
 }
 
-export async function confirmAndEnableTotpMfa(userId: string, code: string): Promise<void> {
-  await withServiceRoleDb(async (tx) => {
+/** Activates the pending authenticator and returns a new set of recovery codes. */
+export async function confirmAndEnableTotpMfa(userId: string, code: string): Promise<string[]> {
+  return withServiceRoleDb(async (tx) => {
     const res = await tx.query<{ pending_totp_secret_encrypted: string | null }>(
       "SELECT pending_totp_secret_encrypted FROM public.local_auth_credentials WHERE user_id = $1 FOR UPDATE",
       [userId]
@@ -908,6 +1047,7 @@ export async function confirmAndEnableTotpMfa(userId: string, code: string): Pro
       [step, userId]
     );
     await tx.query("UPDATE public.profiles SET mfa_enabled = true WHERE id = $1", [userId]);
+    const recoveryCodes = await issueRecoveryCodes(tx, userId);
     await recordAuditEvent(
       {
         actorId: userId,
@@ -917,6 +1057,7 @@ export async function confirmAndEnableTotpMfa(userId: string, code: string): Pro
       },
       tx
     );
+    return recoveryCodes;
   });
 }
 

@@ -318,18 +318,22 @@ export default function AuthPortalPage() {
               {needsMfa && (
                 <div>
                   <label htmlFor="login-totp" className="block text-sm font-semibold mb-1.5 text-amber-800 dark:text-amber-300">
-                    6-Digit Authenticator (TOTP) Code
+                    Authenticator or Recovery Code
                   </label>
                   <input
                     id="login-totp"
                     type="text"
-                    inputMode="numeric"
-                    maxLength={6}
+                    autoComplete="one-time-code"
+                    autoFocus
+                    maxLength={40}
                     value={loginTotp}
                     onChange={(e) => setLoginTotp(e.target.value)}
                     placeholder="123456"
                     className="w-full rounded-lg border border-amber-500 bg-background px-3.5 py-2.5 text-sm font-mono tracking-widest focus:outline-none"
                   />
+                  <p className="mt-1.5 text-xs text-muted-foreground">
+                    Lost your authenticator? Enter one of your recovery codes instead.
+                  </p>
                 </div>
               )}
 
