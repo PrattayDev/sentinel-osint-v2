@@ -25,6 +25,7 @@ const MIGRATION_FILES = [
   "0001_initial_schema.sql",
   "0002_rls_policies.sql",
   "0003_cloud_pg_compat.sql",
+  "0004_shared_graph_links.sql",
 ];
 
 const MIGRATION_LOCK_KEY = 842910472;

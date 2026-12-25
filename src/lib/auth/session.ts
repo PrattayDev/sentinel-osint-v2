@@ -613,6 +613,16 @@ export async function clearSessionCookieOnResponse(): Promise<void> {
   cookieStore.delete(SESSION_COOKIE_NAME);
 }
 
+/**
+ * Local-auth resets that send email run after the response, so neither its content nor its
+ * timing reveals whether an account exists. Supabase must run inline because it sets cookies;
+ * dev mode without email must run inline because it returns the token.
+ */
+export function shouldDeferPasswordReset(): boolean {
+  assertPersistentAuthDatabase();
+  return !isSupabaseConfigured() && isResendConfigured();
+}
+
 export async function requestPasswordResetToken(email: string): Promise<{
   issued: boolean;
   emailSent?: boolean;

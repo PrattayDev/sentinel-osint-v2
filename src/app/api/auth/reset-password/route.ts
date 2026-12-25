@@ -1,8 +1,16 @@
-import { NextRequest, NextResponse } from "next/server";
+import { after, NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { completePasswordReset, requestPasswordResetToken } from "@/lib/auth/session";
+import {
+  completePasswordReset,
+  requestPasswordResetToken,
+  shouldDeferPasswordReset,
+} from "@/lib/auth/session";
 import { enforceApiRateLimit, getClientIp, handleApiError } from "@/lib/api-helpers";
 import { RATE_LIMIT_PROFILES } from "@/lib/security/rate-limiter";
+import { logger } from "@/lib/logger";
+
+const RESET_MESSAGE =
+  "If an account exists for that email, password reset instructions have been issued.";
 
 export async function POST(req: NextRequest) {
   try {
@@ -11,10 +19,23 @@ export async function POST(req: NextRequest) {
     if (limited) return limited;
 
     const { email } = z.object({ email: z.string().email() }).parse(await req.json());
-    const result = await requestPasswordResetToken(email);
+
+    if (shouldDeferPasswordReset()) {
+      after(async () => {
+        try {
+          await requestPasswordResetToken(email);
+        } catch (err) {
+          logger.error("Password reset request failed", { error: (err as Error).message });
+        }
+      });
+      return NextResponse.json({ message: RESET_MESSAGE });
+    }
+
+    // localDevResetToken is only ever set outside production when email is not configured
+    const { localDevResetToken } = await requestPasswordResetToken(email);
     return NextResponse.json({
-      message: "If an account exists for that email, password reset instructions have been issued.",
-      ...result,
+      message: RESET_MESSAGE,
+      ...(localDevResetToken ? { localDevResetToken } : {}),
     });
   } catch (err) {
     return handleApiError(err);

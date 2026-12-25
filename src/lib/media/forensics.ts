@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import exifr from "exifr";
-import sharp from "sharp";
+import sharp, { type Metadata } from "sharp";
 import { PDFDocument } from "pdf-lib";
 import JSZip from "jszip";
 import * as cheerio from "cheerio";
@@ -328,7 +328,7 @@ export async function inspectAuthorizedUpload(params: {
   let dHash: string | null = null;
 
   if (isImage) {
-    let imgMeta: sharp.Metadata;
+    let imgMeta: Metadata;
     try {
       imgMeta = await sharp(params.buffer, { limitInputPixels: 40_000_000 }).metadata();
       dHash = await computePerceptualDHash(params.buffer);
@@ -707,11 +707,12 @@ export async function inspectAuthorizedUpload(params: {
       insertedFindings.push(fRes.rows[0]);
     }
 
-    await tx.query(
+    const entityRes = await tx.query<{ id: string }>(
       `INSERT INTO public.entities
         (workspace_id, investigation_id, entity_type, canonical_value, label, confidence, attributes)
        VALUES ($1, $2, 'file_hash', $3, $4, 'confirmed', $5::jsonb)
-       ON CONFLICT (workspace_id, entity_type, canonical_value) DO UPDATE SET last_seen_at = NOW()`,
+       ON CONFLICT (workspace_id, entity_type, canonical_value) DO UPDATE SET last_seen_at = NOW()
+       RETURNING id`,
       [
         params.workspaceId,
         investigationId,
@@ -719,6 +720,10 @@ export async function inspectAuthorizedUpload(params: {
         `${safeFileName} (${hashes.sha256.slice(0, 12)}…)`,
         JSON.stringify({ fileName: safeFileName, fileKind, ...hashes, dHash }),
       ]
+    );
+    await tx.query(
+      "INSERT INTO public.investigation_entities (investigation_id, entity_id, workspace_id) VALUES ($1, $2, $3)",
+      [investigationId, entityRes.rows[0].id, params.workspaceId]
     );
 
     return { investigationId, findings: insertedFindings, hashes, fileKind, dHash };

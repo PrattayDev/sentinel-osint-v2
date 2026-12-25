@@ -228,7 +228,10 @@ export async function buildAndPersistReport(params: {
                FROM public.entity_relationships r
                JOIN public.entities se ON se.id = r.source_entity_id
                JOIN public.entities te ON te.id = r.target_entity_id
-               WHERE r.investigation_id = ANY($1::uuid[]) AND r.workspace_id = $2`,
+               WHERE r.workspace_id = $2 AND EXISTS (
+                 SELECT 1 FROM public.investigation_relationships l
+                 WHERE l.relationship_id = r.id AND l.investigation_id = ANY($1::uuid[])
+               )`,
               [validInvIds, params.workspaceId]
             ),
           ])

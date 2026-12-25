@@ -143,6 +143,7 @@ Core relational entities:
 - `provider_executions`: Granular per-provider telemetry (`available`, `not_configured`, `running`, `completed`, `partial`, `rate_limited`, `failed`, `unsupported`), latency, HTTP status, rate-limit headers, and error details.
 - `findings` & `evidence_sources`: Normalized intelligence records with category, severity/posture, confidence level, sensitivity flag (`public`, `sensitive_redacted`, `restricted`), timestamps, bookmark flag, tags, and cryptographic source citation hashes.
 - `entities` & `entity_relationships`: Typed graph vertices (`domain`, `ip`, `asn`, `url`, `public_profile`, `organization`, `email`, `file_hash`, `certificate`, `evidence_source`) and directed edges with confidence, verification status, and foreign key to backing `evidence_sources`.
+- `investigation_entities` & `investigation_relationships`: Links recording which investigations observed each shared vertex and edge. A trigger removes a vertex or edge when its last link is deleted.
 - `cases`, `case_investigations`, `case_notes`: Isolated case workspaces (`draft`, `active`, `completed`, `archived`) with non-predictable UUIDv4 identifiers, timeline events, investigator ownership, and authorization notes.
 - `reports` & `report_exports`: Immutable snapshots of generated reports and export artifacts (`pdf`, `json`, `csv`, `stix`).
 - `provider_configuration`: Workspace-scoped metadata (never exposing secret keys to browsers).

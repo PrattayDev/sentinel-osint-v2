@@ -8,7 +8,8 @@ import {
   rerunInvestigation,
 } from "@/lib/engine/orchestrator";
 import { recordAuditEvent } from "@/lib/security/audit";
-import { getClientIp, handleApiError } from "@/lib/api-helpers";
+import { enforceApiRateLimit, getClientIp, handleApiError } from "@/lib/api-helpers";
+import { RATE_LIMIT_PROFILES } from "@/lib/security/rate-limiter";
 
 const uuidParamSchema = z.string().uuid("Invalid investigation UUID");
 
@@ -65,6 +66,13 @@ export async function POST(
       });
       return NextResponse.json({ cancelled: true, inFlightAborted: aborted });
     }
+
+    // Re-runs cost the same as new investigations, so they share one bucket
+    const limited = enforceApiRateLimit(
+      `inv:create:${user.id}`,
+      RATE_LIMIT_PROFILES.createInvestigation
+    );
+    if (limited) return limited;
 
     const rerunResult = await rerunInvestigation(user.id, invId, getClientIp(req));
     return NextResponse.json(rerunResult, { status: 201 });
