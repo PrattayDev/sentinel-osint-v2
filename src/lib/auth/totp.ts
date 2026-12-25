@@ -55,21 +55,31 @@ export function computeTotpCode(secretBase32: string, timestampMs = Date.now(), 
   return String(otp).padStart(6, "0");
 }
 
-export function verifyTotpCode(secretBase32: string, userCode: string, nowMs = Date.now()): boolean {
+/** Returns the time step the code belongs to (allowing one step of clock drift), or null. */
+export function matchTotpStep(
+  secretBase32: string,
+  userCode: string,
+  nowMs = Date.now()
+): number | null {
   const normalized = userCode.trim().replace(/\s+/g, "");
-  if (!/^\d{6}$/.test(normalized)) return false;
+  if (!/^\d{6}$/.test(normalized)) return null;
   for (const offset of [-1, 0, 1]) {
-    const candidate = computeTotpCode(secretBase32, nowMs + offset * 30_000);
+    const candidateMs = nowMs + offset * 30_000;
+    const candidate = computeTotpCode(secretBase32, candidateMs);
     if (
       crypto.timingSafeEqual(
         Buffer.from(candidate, "utf8"),
         Buffer.from(normalized, "utf8")
       )
     ) {
-      return true;
+      return Math.floor(candidateMs / 30_000);
     }
   }
-  return false;
+  return null;
+}
+
+export function verifyTotpCode(secretBase32: string, userCode: string, nowMs = Date.now()): boolean {
+  return matchTotpStep(secretBase32, userCode, nowMs) !== null;
 }
 
 export function buildTotpOtpAuthUri(email: string, secretBase32: string): string {

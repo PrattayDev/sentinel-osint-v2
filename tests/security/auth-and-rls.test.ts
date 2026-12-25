@@ -85,7 +85,9 @@ describe("Authentication, Brute-Force Lockout, TOTP MFA & PostgreSQL Row-Level S
     expect(await resolveUserFromSessionToken(reg.sessionToken)).toBeNull();
 
     //Enroll and confirm TOTP MFA
-    const mfa = await enrollUserTotpMfa(reg.user.id, reg.user.email);
+    const mfa = await enrollUserTotpMfa(reg.user.id, reg.user.email, {
+      password: "AlicePassword123",
+    });
     const validOtp = computeTotpCode(mfa.secret);
     await confirmAndEnableTotpMfa(reg.user.id, validOtp);
 
@@ -101,7 +103,8 @@ describe("Authentication, Brute-Force Lockout, TOTP MFA & PostgreSQL Row-Level S
     const mfaLogin = await loginUserAccount({
       email: "alice@sentinel.local",
       password: "AlicePassword123",
-      totpCode: computeTotpCode(mfa.secret),
+      // The confirmation above used the current code, and codes are single-use
+      totpCode: computeTotpCode(mfa.secret, Date.now() + 30_000),
     });
     expect(mfaLogin.sessionToken).toBeTruthy();
 

@@ -1,6 +1,6 @@
 import { cookies } from "next/headers";
 import { z } from "zod";
-import { withServiceRoleDb, withUserRls } from "@/lib/db";
+import { withServiceRoleDb, withUserRls, type SqlExecutor } from "@/lib/db";
 import { createSupabaseServerClient } from "@/lib/db/supabase";
 import {
   isSupabaseConfigured,
@@ -19,7 +19,7 @@ import {
 } from "@/lib/auth/crypto";
 import {
   generateTotpSecret,
-  verifyTotpCode,
+  matchTotpStep,
   buildTotpOtpAuthUri,
 } from "@/lib/auth/totp";
 import { recordAuditEvent } from "@/lib/security/audit";
@@ -272,6 +272,106 @@ export async function registerUserAccount(
   };
 }
 
+/** Counts a wrong password or MFA code, locking the account at the limit. */
+async function recordFailedAttempt(
+  tx: SqlExecutor,
+  userId: string
+): Promise<{ attempts: number; locked: boolean }> {
+  // Computed in SQL so parallel guesses cannot overwrite each other's count.
+  // A lockout that already ended starts a new count.
+  const res = await tx.query<{ failed_login_attempts: number; locked: boolean }>(
+    `UPDATE public.local_auth_credentials c
+     SET failed_login_attempts = n.attempts,
+         locked_until = CASE WHEN n.attempts >= $2::int
+           THEN NOW() + ($3::int * INTERVAL '1 millisecond') END,
+         updated_at = NOW()
+     FROM (
+       SELECT user_id,
+              CASE WHEN locked_until <= NOW() THEN 1 ELSE failed_login_attempts + 1 END AS attempts
+       FROM public.local_auth_credentials WHERE user_id = $1 FOR UPDATE
+     ) n
+     WHERE c.user_id = n.user_id
+     RETURNING c.failed_login_attempts, (c.locked_until IS NOT NULL) AS locked`,
+    [userId, MAX_FAILED_LOGINS, LOCKOUT_DURATION_MS]
+  );
+  const row = res.rows[0];
+  return { attempts: row?.failed_login_attempts ?? 0, locked: Boolean(row?.locked) };
+}
+
+type FactorCheck =
+  | { outcome: "ok" }
+  | { outcome: "locked" | "mfa_required" | "not_available" }
+  | { outcome: "invalid_password" | "invalid_mfa"; attempts: number; locked: boolean };
+
+/**
+ * Checks a password and/or MFA code under a row lock, so parallel guesses are counted one by one
+ * and an accepted code cannot be reused. Returns failures instead of throwing, because throwing
+ * would roll back the failure count. `onSuccess` runs in the same transaction.
+ */
+async function checkAuthFactors(
+  userId: string,
+  input: { password?: string; totpCode?: string },
+  onSuccess?: (tx: SqlExecutor) => Promise<void>
+): Promise<FactorCheck> {
+  return withServiceRoleDb(async (tx): Promise<FactorCheck> => {
+    const res = await tx.query<{
+      password_hash: string;
+      password_salt: string;
+      totp_secret_encrypted: string | null;
+      totp_last_used_step: number | null;
+      is_locked: boolean;
+      mfa_enabled: boolean;
+    }>(
+      `SELECT c.password_hash, c.password_salt, c.totp_secret_encrypted, c.totp_last_used_step,
+              COALESCE(c.locked_until > NOW(), false) AS is_locked, p.mfa_enabled
+       FROM public.local_auth_credentials c
+       JOIN public.profiles p ON p.id = c.user_id
+       WHERE c.user_id = $1
+       FOR UPDATE OF c`,
+      [userId]
+    );
+    const row = res.rows[0];
+    if (!row) return { outcome: "not_available" };
+    if (row.is_locked) return { outcome: "locked" };
+
+    if (
+      input.password !== undefined &&
+      !(await verifyPassword(input.password, row.password_hash, row.password_salt))
+    ) {
+      return { outcome: "invalid_password", ...(await recordFailedAttempt(tx, userId)) };
+    }
+
+    if (row.mfa_enabled && row.totp_secret_encrypted) {
+      if (!input.totpCode) return { outcome: "mfa_required" };
+      const step = matchTotpStep(decryptServerSecret(row.totp_secret_encrypted), input.totpCode);
+      if (step === null || (row.totp_last_used_step !== null && step <= row.totp_last_used_step)) {
+        return { outcome: "invalid_mfa", ...(await recordFailedAttempt(tx, userId)) };
+      }
+      await tx.query(
+        "UPDATE public.local_auth_credentials SET totp_last_used_step = $1 WHERE user_id = $2",
+        [step, userId]
+      );
+    }
+
+    await tx.query(
+      `UPDATE public.local_auth_credentials
+       SET failed_login_attempts = 0, locked_until = NULL, updated_at = NOW()
+       WHERE user_id = $1`,
+      [userId]
+    );
+    await onSuccess?.(tx);
+    return { outcome: "ok" };
+  });
+}
+
+function accountLockedError(): AuthError {
+  return new AuthError(
+    "Account temporarily locked due to repeated failed login attempts. Try again later.",
+    429,
+    "ACCOUNT_LOCKED"
+  );
+}
+
 export async function loginUserAccount(
   rawInput: unknown,
   meta?: { ipAddress?: string; userAgent?: string }
@@ -336,13 +436,11 @@ export async function loginUserAccount(
       password_hash: string;
       password_salt: string;
       totp_secret_encrypted: string | null;
-      failed_login_attempts: number;
       locked_until: string | null;
     }>(
       `SELECT p.id, p.email, p.full_name, p.system_role, p.mfa_enabled, p.default_workspace_id,
               wm.role AS ws_role,
-              c.password_hash, c.password_salt, c.totp_secret_encrypted,
-              c.failed_login_attempts, c.locked_until
+              c.password_hash, c.password_salt, c.totp_secret_encrypted, c.locked_until
        FROM public.profiles p
        JOIN public.local_auth_credentials c ON c.user_id = p.id
        LEFT JOIN public.workspace_members wm
@@ -370,11 +468,7 @@ export async function loginUserAccount(
     new Date(accountData.locked_until).getTime() <= Date.now();
 
   if (accountData.locked_until && !lockoutExpired) {
-    throw new AuthError(
-      "Account temporarily locked due to repeated failed login attempts. Try again later.",
-      429,
-      "ACCOUNT_LOCKED"
-    );
+    throw accountLockedError();
   }
 
   const validPwd = await verifyPassword(
@@ -384,22 +478,7 @@ export async function loginUserAccount(
   );
 
   if (!validPwd) {
-    // Reset counter if a previous lockout window already elapsed
-    const priorAttempts = lockoutExpired ? 0 : accountData.failed_login_attempts;
-    const nextAttempts = priorAttempts + 1;
-    const lockedUntil =
-      nextAttempts >= MAX_FAILED_LOGINS
-        ? new Date(Date.now() + LOCKOUT_DURATION_MS).toISOString()
-        : null;
-
-    await withServiceRoleDb(async (tx) => {
-      await tx.query(
-        `UPDATE public.local_auth_credentials
-         SET failed_login_attempts = $1, locked_until = $2, updated_at = NOW()
-         WHERE user_id = $3`,
-        [nextAttempts, lockedUntil, accountData.id]
-      );
-    });
+    const failure = await withServiceRoleDb((tx) => recordFailedAttempt(tx, accountData.id));
 
     await recordAuditEvent({
       workspaceId: accountData.default_workspace_id,
@@ -408,7 +487,7 @@ export async function loginUserAccount(
       resourceType: "profile",
       resourceId: accountData.id,
       ipAddress: meta?.ipAddress,
-      metadata: { attempts: nextAttempts, locked: Boolean(lockedUntil) },
+      metadata: { attempts: failure.attempts, locked: failure.locked },
     });
 
     throw new AuthError("Invalid email or password.", 401, "INVALID_CREDENTIALS");
@@ -422,8 +501,9 @@ export async function loginUserAccount(
         "MFA_REQUIRED"
       );
     }
-    const secret = decryptServerSecret(accountData.totp_secret_encrypted);
-    if (!verifyTotpCode(secret, input.totpCode)) {
+    const check = await checkAuthFactors(accountData.id, { totpCode: input.totpCode });
+    if (check.outcome === "locked") throw accountLockedError();
+    if (check.outcome !== "ok") {
       await recordAuditEvent({
         workspaceId: accountData.default_workspace_id,
         actorId: accountData.id,
@@ -431,8 +511,13 @@ export async function loginUserAccount(
         resourceType: "profile",
         resourceId: accountData.id,
         ipAddress: meta?.ipAddress,
+        metadata: "attempts" in check ? { attempts: check.attempts, locked: check.locked } : {},
       });
-      throw new AuthError("Invalid two-factor authentication code.", 401, "INVALID_MFA");
+      throw new AuthError(
+        "Invalid or already used two-factor authentication code. Wait for a new code and try again.",
+        401,
+        "INVALID_MFA"
+      );
     }
   }
 
@@ -709,11 +794,17 @@ export async function completePasswordReset(
       throw new AuthError("Invalid or expired password reset token.", 400, "INVALID_RESET_TOKEN");
     }
     const userId = res.rows[0].user_id;
+    // With MFA on, keep the failure count and lockout. Otherwise someone with access to the
+    // inbox could guess codes without limit by resetting the password between attempts.
     await tx.query(
-      `UPDATE public.local_auth_credentials
+      `UPDATE public.local_auth_credentials c
        SET password_hash = $1, password_salt = $2, reset_token_hash = NULL,
-           reset_expires_at = NULL, failed_login_attempts = 0, locked_until = NULL, updated_at = NOW()
-       WHERE user_id = $3`,
+           reset_expires_at = NULL, pending_totp_secret_encrypted = NULL,
+           failed_login_attempts = CASE WHEN p.mfa_enabled THEN c.failed_login_attempts ELSE 0 END,
+           locked_until = CASE WHEN p.mfa_enabled THEN c.locked_until END,
+           updated_at = NOW()
+       FROM public.profiles p
+       WHERE c.user_id = $3 AND p.id = c.user_id`,
       [hash, salt, userId]
     );
     // Invalidate all existing sessions on password reset
@@ -733,15 +824,62 @@ export async function completePasswordReset(
   });
 }
 
-export async function enrollUserTotpMfa(userId: string, email: string) {
+/**
+ * Starts enrolling (or replacing) an authenticator. Requires the password, plus a current code
+ * when MFA is already on. The active secret is unchanged until the new one is confirmed.
+ */
+export async function enrollUserTotpMfa(
+  userId: string,
+  email: string,
+  input: { password: string; currentCode?: string },
+  meta?: { ipAddress?: string }
+) {
   const secret = generateTotpSecret(20);
   const encrypted = encryptServerSecret(secret);
-  await withServiceRoleDb(async (tx) => {
-    await tx.query(
-      "UPDATE public.local_auth_credentials SET totp_secret_encrypted = $1, updated_at = NOW() WHERE user_id = $2",
-      [encrypted, userId]
-    );
-  });
+  const check = await checkAuthFactors(
+    userId,
+    { password: input.password, totpCode: input.currentCode },
+    async (tx) => {
+      await tx.query(
+        "UPDATE public.local_auth_credentials SET pending_totp_secret_encrypted = $1, updated_at = NOW() WHERE user_id = $2",
+        [encrypted, userId]
+      );
+    }
+  );
+
+  if (check.outcome === "invalid_password" || check.outcome === "invalid_mfa") {
+    await recordAuditEvent({
+      actorId: userId,
+      action: "auth.mfa_change_denied",
+      resourceType: "profile",
+      resourceId: userId,
+      ipAddress: meta?.ipAddress,
+      metadata: { reason: check.outcome, attempts: check.attempts, locked: check.locked },
+    });
+  }
+  switch (check.outcome) {
+    case "ok":
+      break;
+    case "locked":
+      throw accountLockedError();
+    case "invalid_password":
+      throw new AuthError("Incorrect password.", 403, "INVALID_PASSWORD");
+    case "mfa_required":
+      throw new AuthError(
+        "Enter a code from your current authenticator to replace it.",
+        403,
+        "MFA_REQUIRED"
+      );
+    case "invalid_mfa":
+      throw new AuthError(
+        "Invalid or already used code from your current authenticator. Wait for a new code and try again.",
+        403,
+        "INVALID_MFA"
+      );
+    case "not_available":
+      throw new AuthError("MFA enrollment is not available for this account.", 400, "MFA_NOT_AVAILABLE");
+  }
+
   return {
     secret,
     otpauthUri: buildTotpOtpAuthUri(email, secret),
@@ -750,18 +888,25 @@ export async function enrollUserTotpMfa(userId: string, email: string) {
 
 export async function confirmAndEnableTotpMfa(userId: string, code: string): Promise<void> {
   await withServiceRoleDb(async (tx) => {
-    const res = await tx.query<{ totp_secret_encrypted: string | null }>(
-      "SELECT totp_secret_encrypted FROM public.local_auth_credentials WHERE user_id = $1",
+    const res = await tx.query<{ pending_totp_secret_encrypted: string | null }>(
+      "SELECT pending_totp_secret_encrypted FROM public.local_auth_credentials WHERE user_id = $1 FOR UPDATE",
       [userId]
     );
-    const enc = res.rows[0]?.totp_secret_encrypted;
+    const enc = res.rows[0]?.pending_totp_secret_encrypted;
     if (!enc) {
       throw new AuthError("MFA enrollment not initiated.", 400, "MFA_NOT_INITIATED");
     }
-    const secret = decryptServerSecret(enc);
-    if (!verifyTotpCode(secret, code)) {
+    const step = matchTotpStep(decryptServerSecret(enc), code);
+    if (step === null) {
       throw new AuthError("Invalid verification code.", 400, "INVALID_MFA_CODE");
     }
+    await tx.query(
+      `UPDATE public.local_auth_credentials
+       SET totp_secret_encrypted = pending_totp_secret_encrypted, pending_totp_secret_encrypted = NULL,
+           totp_last_used_step = $1, updated_at = NOW()
+       WHERE user_id = $2`,
+      [step, userId]
+    );
     await tx.query("UPDATE public.profiles SET mfa_enabled = true WHERE id = $1", [userId]);
     await recordAuditEvent(
       {
