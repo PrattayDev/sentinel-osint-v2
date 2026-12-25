@@ -1,6 +1,6 @@
 import pLimit from "p-limit";
 import { z } from "zod";
-import { withUserRls } from "@/lib/db";
+import { withUserRls, type SqlExecutor } from "@/lib/db";
 import { sanitizeAttributeValue, sanitizeUntrustedText } from "@/lib/security/sanitize";
 import { checkSlidingWindowRateLimit } from "@/lib/security/rate-limiter";
 import { recordAuditEvent, recordUsageEvent } from "@/lib/security/audit";
@@ -174,15 +174,65 @@ function synthesizeVerdictAndDefensiveSummary(
   return synthesized;
 }
 
-export async function executeUniversalInvestigation(
-  params: {
-    userId: string;
-    workspaceId: string;
-    input: unknown;
-    ipAddress?: string;
-    providerOverrides?: OsintProvider<string>[];
+/** Longer than any request may run (Vercel stops them at 5 minutes). */
+const INTERRUPTED_AFTER_MINUTES = 10;
+
+/**
+ * Marks runs as failed when their server was killed before it could. Called when runs are read,
+ * so it needs no scheduled job. If a slow run does finish later, its result replaces the status.
+ */
+export async function failInterruptedInvestigations(
+  tx: SqlExecutor,
+  workspaceId: string
+): Promise<void> {
+  const res = await tx.query<{ id: string }>(
+    `UPDATE public.investigations SET status = 'failed', completed_at = NOW()
+     WHERE workspace_id = $1 AND status = 'running'
+       AND started_at < NOW() - $2::int * INTERVAL '1 minute'
+     RETURNING id`,
+    [workspaceId, INTERRUPTED_AFTER_MINUTES]
+  );
+  if (res.rows.length === 0) return;
+  await tx.query(
+    `UPDATE public.investigation_jobs
+     SET status = 'failed', completed_at = NOW(), error_message = 'The server stopped before this run finished.'
+     WHERE investigation_id = ANY($1::uuid[]) AND status = 'running'`,
+    [res.rows.map((r) => r.id)]
+  );
+}
+
+/** Records that a run stopped on an error. Leaves cancelled and finished runs unchanged. */
+async function failInvestigation(userId: string, investigationId: string): Promise<void> {
+  try {
+    await withUserRls(userId, async (tx) => {
+      await tx.query(
+        "UPDATE public.investigations SET status = 'failed', completed_at = NOW() WHERE id = $1 AND status = 'running'",
+        [investigationId]
+      );
+      await tx.query(
+        `UPDATE public.investigation_jobs
+         SET status = 'failed', completed_at = NOW(), error_message = 'A server error stopped this run.'
+         WHERE investigation_id = $1 AND status = 'running'`,
+        [investigationId]
+      );
+    });
+  } catch (err) {
+    logger.error("Could not mark investigation as failed", {
+      investigationId,
+      error: (err as Error).message,
+    });
   }
-) {
+}
+
+interface InvestigationParams {
+  userId: string;
+  workspaceId: string;
+  input: unknown;
+  ipAddress?: string;
+  providerOverrides?: OsintProvider<string>[];
+}
+
+export async function executeUniversalInvestigation(params: InvestigationParams) {
   const parsed = createInvestigationSchema.parse(params.input);
   const resolvedType: TargetType = parsed.targetType ?? detectTargetType(parsed.targetValue);
   const { canonical, metadata: targetMetadata } = canonicalizeTarget(
@@ -264,6 +314,39 @@ export async function executeUniversalInvestigation(
     return { investigationId: invId, jobId: jobRes.rows[0].id };
   });
 
+  try {
+    return await runInvestigation(params, {
+      parsed,
+      resolvedType,
+      canonical,
+      targetMetadata,
+      selectedProviders,
+      investigationId,
+      jobId,
+    });
+  } catch (err) {
+    await failInvestigation(params.userId, investigationId);
+    throw err;
+  } finally {
+    activeJobControllers.delete(investigationId);
+  }
+}
+
+/** Runs the providers for an investigation that already exists, and saves the results. */
+async function runInvestigation(
+  params: InvestigationParams,
+  created: {
+    parsed: CreateInvestigationInput;
+    resolvedType: TargetType;
+    canonical: string;
+    targetMetadata: Record<string, unknown>;
+    selectedProviders: OsintProvider<string>[];
+    investigationId: string;
+    jobId: string;
+  }
+) {
+  const { parsed, resolvedType, canonical, targetMetadata, selectedProviders, investigationId, jobId } =
+    created;
   const abortController = new AbortController();
   activeJobControllers.set(investigationId, abortController);
 
@@ -793,12 +876,17 @@ export async function executeUniversalInvestigation(
 
 export async function getInvestigationDetails(userId: string, investigationId: string) {
   return withUserRls(userId, async (tx) => {
-    const invRes = await tx.query<Record<string, unknown>>(
-      "SELECT * FROM public.investigations WHERE id = $1",
-      [investigationId]
-    );
+    const readInvestigation = () =>
+      tx.query<Record<string, unknown>>("SELECT * FROM public.investigations WHERE id = $1", [
+        investigationId,
+      ]);
+    let invRes = await readInvestigation();
     if (invRes.rows.length === 0) {
       return null;
+    }
+    if (invRes.rows[0].status === "running") {
+      await failInterruptedInvestigations(tx, String(invRes.rows[0].workspace_id));
+      invRes = await readInvestigation();
     }
     const [providersRes, findingsRes, sourcesRes, entitiesRes, relsRes] = await Promise.all([
       tx.query("SELECT * FROM public.provider_executions WHERE investigation_id = $1 ORDER BY created_at ASC", [investigationId]),

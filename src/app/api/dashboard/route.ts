@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireServerSession } from "@/lib/auth/session";
 import { withUserRls } from "@/lib/db";
+import { failInterruptedInvestigations } from "@/lib/engine/orchestrator";
 import { getProviderCatalogSummary } from "@/lib/providers/registry";
 import { getRuntimeSummary } from "@/lib/config/env";
 import { handleApiError } from "@/lib/api-helpers";
@@ -11,6 +12,7 @@ export async function GET() {
     const wsId = user.defaultWorkspaceId;
 
     const metrics = await withUserRls(user.id, async (tx) => {
+      await failInterruptedInvestigations(tx, wsId);
       const [
         statusCounts,
         byType,

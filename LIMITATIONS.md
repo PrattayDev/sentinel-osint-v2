@@ -49,8 +49,7 @@ Parts of the app that do not work fully yet:
 - **Automatic retention**: "Automatically hard-delete expired investigations" only runs in that worker. On a Vercel-only deployment nothing is deleted automatically. "Run Retention Purge Now" in Settings does work.
 - **GPS redaction setting**: "Redact EXIF GPS coordinates by default" has no effect. Coordinates are always redacted.
 - **Upload size on Vercel**: the app accepts files up to 10 MiB, but Vercel Functions reject request bodies above about 4.5 MB.
-- **Interrupted investigations**: if the server stops or saving fails partway, an investigation can stay marked as running.
-- **Interrupted sign-up**: if the server fails between creating the profile and saving the password, that email address can neither sign in nor register again.
+- **Interrupted investigations**: if the server is killed partway, the run shows as running until it is viewed after 10 minutes, then as failed. Its partial results are lost.
 - **PDF reports**: characters outside Latin-1, such as Bangla, print as `?`, and very long words such as URLs are cut off. JSON and CSV exports are complete.
 - **Large pages**: web pages over 1 MiB fail instead of being inspected in part.
 - **Supabase Auth mode**: MFA is only available with the built-in accounts.
