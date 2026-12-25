@@ -31,7 +31,9 @@ const MIGRATION_FILES = [
   "0007_shared_rate_limits.sql",
 ];
 
-const MIGRATION_LOCK_KEY = 842910472;
+// Not 842910472: earlier versions took that key as a session lock, which a connection
+// pooler can leave held indefinitely.
+const MIGRATION_LOCK_KEY = 842910473;
 
 async function applyPendingMigrations(executor: SqlExecutor): Promise<void> {
   await executor.exec(`
@@ -57,6 +59,39 @@ async function applyPendingMigrations(executor: SqlExecutor): Promise<void> {
       );
       logger.info("Applied PostgreSQL migration", { file });
     }
+  }
+}
+
+async function hasPendingMigrations(executor: SqlExecutor): Promise<boolean> {
+  const table = await executor.query<{ found: boolean }>(
+    "SELECT to_regclass('public._sentinel_migrations') IS NOT NULL AS found"
+  );
+  if (!table.rows[0].found) return true;
+  const applied = await executor.query<{ filename: string }>(
+    "SELECT filename FROM public._sentinel_migrations"
+  );
+  const names = new Set(applied.rows.map((r) => r.filename));
+  return MIGRATION_FILES.some((file) => !names.has(file));
+}
+
+/**
+ * Applies pending migrations in one transaction. The lock stops instances that start together
+ * from racing, and belongs to the transaction, so it is always released with it. A session lock
+ * is not safe here: behind a pooler, the unlock can run on a different connection, leaving the
+ * lock held and hanging every later start. When nothing is pending, no lock is taken.
+ */
+export async function migrateRemoteDatabase(executor: SqlExecutor): Promise<void> {
+  if (!(await hasPendingMigrations(executor))) return;
+  await executor.exec("BEGIN");
+  try {
+    await executor.exec("SET LOCAL lock_timeout = '20s'");
+    await executor.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK_KEY]);
+    // Skips anything another instance applied while this one waited
+    await applyPendingMigrations(executor);
+    await executor.exec("COMMIT");
+  } catch (err) {
+    await executor.exec("ROLLBACK").catch(() => undefined);
+    throw err;
   }
 }
 
@@ -117,19 +152,13 @@ export async function getRemotePgPool(): Promise<Pool | null> {
 
       const client = await pool.connect();
       try {
-        // Advisory lock prevents concurrent serverless cold starts from racing migrations
-        await client.query("SELECT pg_advisory_lock($1)", [MIGRATION_LOCK_KEY]);
-        try {
-          await applyPendingMigrations(wrapPgClient(client));
-        } finally {
-          await client.query("SELECT pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY]).catch(() => undefined);
-        }
+        await migrateRemoteDatabase(wrapPgClient(client));
       } catch (err) {
+        client.release(true);
         await pool.end().catch(() => undefined);
         throw err;
-      } finally {
-        client.release();
       }
+      client.release();
 
       return pool;
     })().catch((err) => {
