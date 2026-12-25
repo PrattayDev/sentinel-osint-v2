@@ -8,7 +8,8 @@ export default defineConfig({
     environment: "node",
     globals: true,
     include: ["tests/**/*.test.ts", "tests/**/*.test.tsx"],
-    exclude: ["tests/e2e/**", "node_modules/**", ".next/**"],
+    // tests/live calls outside services: see vitest.live.config.ts
+    exclude: ["tests/e2e/**", "tests/live/**", "node_modules/**", ".next/**"],
     testTimeout: 30000,
     hookTimeout: 30000,
   },

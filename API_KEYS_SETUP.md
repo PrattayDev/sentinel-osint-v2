@@ -12,12 +12,13 @@ Sentinel OSINT is designed for **zero-mock transparency**:
 
 | Variable | Required in Prod | Purpose |
 |---|---|---|
-| `SESSION_SECRET` | **Yes** (`>= 32` chars) | Signs local sessions and encrypts TOTP secrets via AES-256-GCM. Generate with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. |
-| `NEXT_PUBLIC_APP_URL` | Yes | Canonical public origin (e.g., `https://sentinel.yourdomain.com`) enforced by CSRF Origin validation on state-mutating `/api/*` routes. |
-| `NEXT_PUBLIC_SUPABASE_URL` | Recommended | Supabase project URL for cloud PostgreSQL + Supabase Auth. |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Recommended | Supabase anonymous public JWT key (enforced by PostgreSQL RLS). |
-| `SUPABASE_SERVICE_ROLE_KEY` | Server-only | Supabase service-role key for server-verified worker state updates. Never expose client-side. |
-| `REDIS_URL` | Optional | Redis connection URI (`redis://` or `rediss://`) read by `worker/index.ts`. Rate limits do not need it: they are shared through PostgreSQL. |
+| `SESSION_SECRET` | **Yes** (`>= 32` chars) | Encrypts TOTP secrets via AES-256-GCM and hashes rate limit keys. Changing it breaks existing MFA enrollments. Generate with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. |
+| `NEXT_PUBLIC_APP_URL` | Yes | Canonical public origin (e.g., `https://sentinel.yourdomain.com`) used for password reset links and secure cookies. |
+| `DATABASE_URL` | **Yes** on Vercel | PostgreSQL connection string (Neon, Supabase or other). Without it, data does not survive on serverless hosts. |
+| `RESEND_API_KEY`, `EMAIL_FROM` | For password resets | Sends password reset emails through Resend. |
+| `NEXT_PUBLIC_SUPABASE_URL` | Optional | Set with the anon key to use Supabase Auth instead of built-in accounts. `DATABASE_URL` is still required. |
+| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Optional | Supabase anonymous public JWT key (enforced by PostgreSQL RLS). |
+| `REDIS_URL` | Optional | Redis connection URI (`redis://` or `rediss://`) read only by `worker/index.ts`. The app does not queue work to it yet, so setting it has no benefit today. |
 
 ---
 

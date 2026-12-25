@@ -5,7 +5,6 @@ import JSZip from "jszip";
 import {
   isPublicRoutableIp,
   validateSafeUrlDestination,
-  safeHttpInspect,
   SsrfBlockedError,
 } from "@/lib/security/ssrf-guard";
 import {
@@ -79,21 +78,6 @@ describe("SSRF, Cloud IMDS, IPv6 Translation & DNS-Rebinding Guard", () => {
         { address: "127.0.0.1", family: 4 },
       ])
     ).rejects.toThrow(SsrfBlockedError);
-  });
-
-  it("enforces streaming byte limits and socket timeouts on live public HTTP inspection", async () => {
-    await expect(
-      safeHttpInspect("https://example.com", {
-        maxBytes: 64,
-        timeoutMs: 8_000,
-      })
-    ).rejects.toThrow(/exceed|RESPONSE_TOO_LARGE/i);
-
-    await expect(
-      safeHttpInspect("https://example.com", {
-        timeoutMs: 1,
-      })
-    ).rejects.toThrow(/timed out|TIMEOUT/i);
   });
 });
 
