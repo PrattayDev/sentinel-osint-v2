@@ -29,7 +29,7 @@ flowchart TB
     subgraph Server["Next.js Route Handlers & Server Actions"]
         AuthGuard["Session, Workspace RBAC & Responsible-Use Guard"]
         InputVal["Zod Validation & Target Canonicalization"]
-        RateLimit["Per-User & Per-Provider Rate Limiter (Redis / Memory)"]
+        RateLimit["Per-User & Per-Provider Rate Limiter (shared via PostgreSQL)"]
         Orchestrator["Investigation Orchestrator & Job Dispatcher"]
         ReportGen["Reporting & Export Engine (CSV-Safe, PDF, STIX 2.1)"]
     end

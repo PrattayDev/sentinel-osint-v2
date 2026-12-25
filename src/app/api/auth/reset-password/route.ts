@@ -15,7 +15,7 @@ const RESET_MESSAGE =
 export async function POST(req: NextRequest) {
   try {
     const ip = getClientIp(req);
-    const limited = enforceApiRateLimit(`auth:reset:${ip}`, RATE_LIMIT_PROFILES.authAttempt);
+    const limited = await enforceApiRateLimit(`auth:reset:${ip}`, RATE_LIMIT_PROFILES.authAttempt);
     if (limited) return limited;
 
     const { email } = z.object({ email: z.string().email() }).parse(await req.json());
@@ -45,7 +45,7 @@ export async function POST(req: NextRequest) {
 export async function PUT(req: NextRequest) {
   try {
     const ip = getClientIp(req);
-    const limited = enforceApiRateLimit(`auth:reset-complete:${ip}`, RATE_LIMIT_PROFILES.authAttempt);
+    const limited = await enforceApiRateLimit(`auth:reset-complete:${ip}`, RATE_LIMIT_PROFILES.authAttempt);
     if (limited) return limited;
 
     const { token, newPassword } = z

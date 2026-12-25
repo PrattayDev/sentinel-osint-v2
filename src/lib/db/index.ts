@@ -28,6 +28,7 @@ const MIGRATION_FILES = [
   "0004_shared_graph_links.sql",
   "0005_mfa_hardening.sql",
   "0006_mfa_recovery_codes.sql",
+  "0007_shared_rate_limits.sql",
 ];
 
 const MIGRATION_LOCK_KEY = 842910472;

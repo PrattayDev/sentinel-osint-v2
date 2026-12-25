@@ -368,7 +368,7 @@ export async function executeUniversalInvestigation(
           }
 
           // Per-provider rate limit check
-          const rl = checkSlidingWindowRateLimit(`provider:${provider.id}:${params.userId}`, 30, 60_000);
+          const rl = await checkSlidingWindowRateLimit(`provider:${provider.id}:${params.userId}`, 30, 60_000);
           if (!rl.allowed) {
             return {
               providerId: provider.id,

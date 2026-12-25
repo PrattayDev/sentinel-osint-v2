@@ -26,11 +26,11 @@ export function getClientIp(req: NextRequest): string {
   return req.headers.get("x-real-ip") ?? "127.0.0.1";
 }
 
-export function enforceApiRateLimit(
+export async function enforceApiRateLimit(
   bucketKey: string,
   profile: { limit: number; windowMs: number }
-): NextResponse | null {
-  const decision = checkSlidingWindowRateLimit(bucketKey, profile.limit, profile.windowMs);
+): Promise<NextResponse | null> {
+  const decision = await checkSlidingWindowRateLimit(bucketKey, profile.limit, profile.windowMs);
   if (!decision.allowed) {
     return NextResponse.json(
       {

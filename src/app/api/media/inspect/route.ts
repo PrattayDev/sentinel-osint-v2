@@ -11,7 +11,7 @@ import { RATE_LIMIT_PROFILES } from "@/lib/security/rate-limiter";
 export async function POST(req: NextRequest) {
   try {
     const user = await requireServerSession();
-    const limited = enforceApiRateLimit(`media:upload:${user.id}`, RATE_LIMIT_PROFILES.mediaUpload);
+    const limited = await enforceApiRateLimit(`media:upload:${user.id}`, RATE_LIMIT_PROFILES.mediaUpload);
     if (limited) return limited;
 
     const contentLength = Number(req.headers.get("content-length") ?? "0");

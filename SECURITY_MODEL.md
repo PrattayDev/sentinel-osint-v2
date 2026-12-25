@@ -55,7 +55,7 @@ Implemented in `src/lib/security/ssrf-guard.ts` and enforced on **all** URL, HTT
 - **Ephemeral Processing**: Uploaded bytes are processed in memory or isolated temporary storage and deleted immediately after metadata/hash extraction unless explicitly saved under workspace retention rules.
 
 ### 2.5 Rate Limiting, Quotas & Abuse Prevention
-- **Per-User Rate Limits**: Sliding-window enforcement on authentication endpoints (brute-force protection), investigation creation, file uploads, and exports.
+- **Per-User Rate Limits**: Sliding-window enforcement on authentication endpoints (brute-force protection), investigation creation, file uploads, and exports. Counts are stored in PostgreSQL under hashed keys, so all server instances share one limit. If the database is unreachable, each instance limits on its own.
 - **Per-Provider Rate Limits & Concurrency**: Individual provider adapters enforce bounded concurrency and provider-specific rate limits, surfacing `rate_limited` with `Retry-After` telemetry instead of hammering upstream services.
 - **Audit Logging**: Privileged and privacy-sensitive operations (login failures, account deletion, case creation/deletion, sensitive coordinate reveal, retention purge, admin actions) emit structured `audit_events`.
 

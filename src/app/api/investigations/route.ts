@@ -44,7 +44,7 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const user = await requireServerSession();
-    const limited = enforceApiRateLimit(
+    const limited = await enforceApiRateLimit(
       `inv:create:${user.id}`,
       RATE_LIMIT_PROFILES.createInvestigation
     );
