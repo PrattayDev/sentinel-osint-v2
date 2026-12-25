@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireServerSession } from "@/lib/auth/session";
 import { withUserRls } from "@/lib/db";
-import { executeUniversalInvestigation } from "@/lib/engine/orchestrator";
+import {
+  executeUniversalInvestigation,
+  failInterruptedInvestigations,
+} from "@/lib/engine/orchestrator";
 import { enforceApiRateLimit, getClientIp, handleApiError } from "@/lib/api-helpers";
 import { RATE_LIMIT_PROFILES } from "@/lib/security/rate-limiter";
 
@@ -13,6 +16,7 @@ export async function GET(req: NextRequest) {
     const q = url.searchParams.get("q")?.trim();
 
     const rows = await withUserRls(user.id, async (tx) => {
+      await failInterruptedInvestigations(tx, user.defaultWorkspaceId);
       const params: unknown[] = [user.defaultWorkspaceId];
       let where = "WHERE workspace_id = $1";
       if (targetType && targetType !== "all") {

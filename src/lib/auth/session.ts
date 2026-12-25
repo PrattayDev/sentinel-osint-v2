@@ -74,12 +74,11 @@ export const loginInputSchema = z.object({
   totpCode: z.string().trim().max(40).optional(), // authenticator or recovery code
 });
 
-async function ensureProfileAndWorkspaceForUser(params: {
-  userId?: string;
-  email: string;
-  fullName: string;
-}): Promise<{ userId: string; workspaceId: string }> {
-  return withServiceRoleDb(async (tx) => {
+async function ensureProfileAndWorkspaceForUser(
+  params: { userId?: string; email: string; fullName: string },
+  existingTx?: SqlExecutor
+): Promise<{ userId: string; workspaceId: string }> {
+  const ensure = async (tx: SqlExecutor) => {
     const normalizedEmail = params.email.trim().toLowerCase();
     const existing = await tx.query<{
       id: string;
@@ -136,7 +135,30 @@ async function ensureProfileAndWorkspaceForUser(params: {
     );
 
     return { userId: insertedProfile.id, workspaceId };
-  });
+  };
+  return existingTx ? ensure(existingTx) : withServiceRoleDb(ensure);
+}
+
+/**
+ * Sign-up used to save the profile before the password, so an interruption left a profile that
+ * could neither sign in nor register again. This removes such a leftover. An account without a
+ * password may also belong to Supabase Auth, so anything ever used or holding data is kept.
+ */
+async function removeInterruptedSignup(tx: SqlExecutor, email: string): Promise<void> {
+  await tx.query(
+    `DELETE FROM public.profiles p
+     WHERE p.email = $1
+       AND p.created_at < NOW() - INTERVAL '1 minute'
+       AND NOT EXISTS (SELECT 1 FROM public.local_auth_credentials c WHERE c.user_id = p.id)
+       AND NOT EXISTS (SELECT 1 FROM public.audit_events a WHERE a.actor_id = p.id)
+       AND NOT EXISTS (SELECT 1 FROM public.investigations i WHERE i.created_by = p.id)
+       AND NOT EXISTS (SELECT 1 FROM public.cases k WHERE k.owner_id = p.id)`,
+    [email]
+  );
+}
+
+function emailExistsError(): AuthError {
+  return new AuthError("An account with this email address already exists.", 409, "EMAIL_EXISTS");
 }
 
 function assertPersistentAuthDatabase(): void {
@@ -205,47 +227,47 @@ export async function registerUserAccount(
   }
 
   // Local PostgreSQL Auth Mode
-  const existingCheck = await withServiceRoleDb(async (tx) =>
-    tx.query<{ id: string }>("SELECT id FROM public.profiles WHERE email = $1", [
+  const existingCheck = await withServiceRoleDb(async (tx) => {
+    await removeInterruptedSignup(tx, normalizedEmail);
+    return tx.query<{ id: string }>("SELECT id FROM public.profiles WHERE email = $1", [
       normalizedEmail,
-    ])
-  );
-  if (existingCheck.rows.length > 0) {
-    throw new AuthError(
-      "An account with this email address already exists.",
-      409,
-      "EMAIL_EXISTS"
-    );
-  }
+    ]);
+  });
+  if (existingCheck.rows.length > 0) throw emailExistsError();
 
   const { hash, salt } = await hashPassword(input.password);
-  const { userId, workspaceId } = await ensureProfileAndWorkspaceForUser({
-    email: normalizedEmail,
-    fullName: input.fullName,
-  });
-
   const rawToken = generateOpaqueToken(32);
   const tokenHash = sha256Hex(rawToken);
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
 
-  await withServiceRoleDb(async (tx) => {
+  // One transaction, so an interruption cannot leave an account without a password
+  const { userId, workspaceId } = await withServiceRoleDb(async (tx) => {
+    const account = await ensureProfileAndWorkspaceForUser(
+      { email: normalizedEmail, fullName: input.fullName },
+      tx
+    );
     await tx.query(
       `INSERT INTO public.local_auth_credentials (user_id, password_hash, password_salt)
        VALUES ($1, $2, $3)`,
-      [userId, hash, salt]
+      [account.userId, hash, salt]
     );
     await tx.query(
       `INSERT INTO public.local_auth_sessions
         (user_id, token_hash, mfa_verified, ip_address, user_agent, expires_at)
        VALUES ($1, $2, true, $3, $4, $5)`,
       [
-        userId,
+        account.userId,
         tokenHash,
         meta?.ipAddress ?? null,
         meta?.userAgent ?? null,
         expiresAt.toISOString(),
       ]
     );
+    return account;
+  }).catch((err: unknown) => {
+    // Unique violation: the same email signed up at the same moment
+    if ((err as { code?: string }).code === "23505") throw emailExistsError();
+    throw err;
   });
 
   await recordAuditEvent({
@@ -798,7 +820,9 @@ export async function requestPasswordResetToken(email: string): Promise<{
 
   const updated = await withServiceRoleDb(async (tx) => {
     const userRes = await tx.query<{ id: string }>(
-      "SELECT id FROM public.profiles WHERE email = $1",
+      `SELECT p.id FROM public.profiles p
+       JOIN public.local_auth_credentials c ON c.user_id = p.id
+       WHERE p.email = $1`,
       [normalized]
     );
     if (userRes.rows.length === 0) return false;
