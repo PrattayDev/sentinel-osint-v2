@@ -1,8 +1,9 @@
 import crypto from "node:crypto";
-import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
+import { PDFDocument, rgb } from "pdf-lib";
 import { withUserRls } from "@/lib/db";
 import { serializeSafeCsv } from "@/lib/security/csv-safe";
 import { sanitizeUntrustedText } from "@/lib/security/sanitize";
+import { PdfTextWriter } from "@/lib/reports/pdf-text";
 import { sha256Hex } from "@/lib/auth/crypto";
 import { recordAuditEvent } from "@/lib/security/audit";
 import { AppError } from "@/lib/api-helpers";
@@ -387,23 +388,15 @@ export async function buildAndPersistReport(params: {
   });
 }
 
-function toAsciiSafePdfString(str: string): string {
-  // Standard PDF WinAnsi fonts only render Latin-1 printable characters cleanly
-  return str
-    .replace(/[^\x20-\x7E\xA0-\xFF]/g, "?")
-    .replace(/\s+/g, " ")
-    .trim();
-}
+const MAX_PDF_RELATIONSHIPS = 40;
 
 export async function renderPdfReportBuffer(report: StructuredInvestigationReport): Promise<Buffer> {
   const pdfDoc = await PDFDocument.create();
-  pdfDoc.setTitle(toAsciiSafePdfString(report.reportMetadata.title));
+  pdfDoc.setTitle(report.reportMetadata.title);
   pdfDoc.setAuthor("Sentinel OSINT Platform");
   pdfDoc.setCreator("Sentinel OSINT Reporting Engine");
 
-  const fontRegular = await pdfDoc.embedFont(StandardFonts.Helvetica);
-  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-  const fontMono = await pdfDoc.embedFont(StandardFonts.Courier);
+  const writer = await PdfTextWriter.create(pdfDoc);
 
   const pageWidth = 595.28; // A4
   const pageHeight = 841.89;
@@ -418,24 +411,6 @@ export async function renderPdfReportBuffer(report: StructuredInvestigationRepor
       currentPage = pdfDoc.addPage([pageWidth, pageHeight]);
       cursorY = pageHeight - margin;
     }
-  };
-
-  const wrapLines = (text: string, maxChars: number): string[] => {
-    const clean = toAsciiSafePdfString(text);
-    if (!clean) return [""];
-    const words = clean.split(" ");
-    const lines: string[] = [];
-    let current = "";
-    for (const w of words) {
-      if ((current + " " + w).trim().length > maxChars) {
-        if (current) lines.push(current);
-        current = w.length > maxChars ? w.slice(0, maxChars) : w;
-      } else {
-        current = current ? `${current} ${w}` : w;
-      }
-    }
-    if (current) lines.push(current);
-    return lines;
   };
 
   const drawSectionHeading = (num: string, title: string) => {
@@ -455,25 +430,25 @@ export async function renderPdfReportBuffer(report: StructuredInvestigationRepor
       height: 20,
       color: rgb(0.85, 0.47, 0.02),
     });
-    currentPage.drawText(`${num}. ${toAsciiSafePdfString(title).toUpperCase()}`, {
+    writer.draw(currentPage, `${num}. ${title.toUpperCase()}`, {
       x: margin + 10,
       y: cursorY + 2,
       size: 10,
-      font: fontBold,
+      style: "bold",
       color: rgb(0.32, 0.19, 0.04),
     });
     cursorY -= 18;
   };
 
   const drawParagraph = (text: string, size = 9, bold = false, mono = false) => {
-    const lines = wrapLines(text, mono ? 78 : 88);
-    for (const line of lines) {
+    const style = mono ? "mono" : bold ? "bold" : "regular";
+    for (const line of writer.wrap(text, style, size, contentWidth)) {
       ensureSpace(size + 5);
-      currentPage.drawText(line, {
+      writer.draw(currentPage, line, {
         x: margin,
         y: cursorY,
         size,
-        font: mono ? fontMono : bold ? fontBold : fontRegular,
+        style,
         color: rgb(0.14, 0.11, 0.08),
       });
       cursorY -= size + 4;
@@ -495,27 +470,30 @@ export async function renderPdfReportBuffer(report: StructuredInvestigationRepor
     height: 4,
     color: rgb(0.96, 0.68, 0.12),
   });
-  currentPage.drawText("SENTINEL OSINT // DEFENSIVE INTELLIGENCE REPORT", {
+  writer.draw(currentPage, "SENTINEL OSINT // DEFENSIVE INTELLIGENCE REPORT", {
     x: margin,
     y: pageHeight - 34,
     size: 11,
-    font: fontBold,
+    style: "bold",
     color: rgb(0.98, 0.75, 0.15),
   });
-  currentPage.drawText(toAsciiSafePdfString(report.reportMetadata.title).slice(0, 80), {
+  const { title } = report.reportMetadata;
+  const bannerTitle = writer.truncate(title, "bold", 14, contentWidth);
+  writer.draw(currentPage, bannerTitle, {
     x: margin,
     y: pageHeight - 54,
     size: 14,
-    font: fontBold,
+    style: "bold",
     color: rgb(0.99, 0.98, 0.94),
   });
-  currentPage.drawText(
+  writer.draw(
+    currentPage,
     `Report ID: ${report.reportMetadata.reportId} | Generated: ${report.reportMetadata.generatedAt}`,
     {
       x: margin,
       y: pageHeight - 70,
       size: 8,
-      font: fontMono,
+      style: "mono",
       color: rgb(0.84, 0.78, 0.66),
     }
   );
@@ -523,6 +501,7 @@ export async function renderPdfReportBuffer(report: StructuredInvestigationRepor
 
   // 1. Metadata & 2. Scope
   drawSectionHeading("1", "Report Metadata & Investigation Scope");
+  if (bannerTitle.endsWith("…")) drawParagraph(`Title: ${title}`, 9, true);
   drawParagraph(`Analyst: ${report.reportMetadata.generatedByEmail} | Workspace: ${report.reportMetadata.workspaceId}`);
   drawParagraph(`Authorized Scope: ${report.investigationScope.scopeStatements.join(" | ") || "N/A"}`);
 
@@ -565,7 +544,7 @@ export async function renderPdfReportBuffer(report: StructuredInvestigationRepor
   } else {
     for (const ref of report.evidenceReferences) {
       drawParagraph(
-        `- [${ref.providerId}] ${ref.citationLabel || ref.sourceName} ${ref.sourceUrl ? `(${ref.sourceUrl})` : ""} | SHA256: ${(ref.contentHash ?? "N/A").slice(0, 24)}`,
+        `- [${ref.providerId}] ${ref.citationLabel || ref.sourceName} ${ref.sourceUrl ? `(${ref.sourceUrl})` : ""} | SHA256: ${ref.contentHash ?? "N/A"}`,
         8,
         false,
         true
@@ -578,7 +557,7 @@ export async function renderPdfReportBuffer(report: StructuredInvestigationRepor
   if (report.relationshipAnalysis.length === 0) {
     drawParagraph("No multi-entity graph edges extracted.");
   } else {
-    for (const rel of report.relationshipAnalysis.slice(0, 40)) {
+    for (const rel of report.relationshipAnalysis.slice(0, MAX_PDF_RELATIONSHIPS)) {
       drawParagraph(
         `${rel.sourceType}:${rel.sourceValue} --[${rel.relationshipType}]--> ${rel.targetType}:${rel.targetValue} (Conf: ${rel.confidence}, Status: ${rel.verificationStatus})`,
         8,
@@ -588,6 +567,11 @@ export async function renderPdfReportBuffer(report: StructuredInvestigationRepor
     }
   }
 
+  const omitted = report.relationshipAnalysis.length - MAX_PDF_RELATIONSHIPS;
+  if (omitted > 0) {
+    drawParagraph(`${omitted} more relationships are not shown here. The JSON export lists all of them.`, 8.5);
+  }
+
   // 8. Timeline, Limitations & Conclusions
   drawSectionHeading("7", "Confidence Limitations, Errors & Evidence-Backed Conclusions");
   drawParagraph(report.confidenceAndLimitations.epistemicNotice, 8.5);
@@ -595,21 +579,31 @@ export async function renderPdfReportBuffer(report: StructuredInvestigationRepor
     drawParagraph(`* ${c}`, 9, true);
   }
 
+  if (writer.hasMissingCharacters) {
+    drawParagraph(
+      "Some characters could not be printed in this PDF and appear as \"?\". The JSON export has the full text.",
+      9,
+      true
+    );
+  }
+
   // Stamp page numbers across all pages
   const pages = pdfDoc.getPages();
   pages.forEach((p, idx) => {
-    p.drawText(
+    writer.draw(
+      p,
       `Sentinel OSINT Confidential Investigation Artifact — Page ${idx + 1} of ${pages.length}`,
       {
         x: margin,
         y: 22,
         size: 8,
-        font: fontRegular,
+        style: "regular",
         color: rgb(0.45, 0.5, 0.58),
       }
     );
   });
 
+  writer.finish();
   const pdfBytes = await pdfDoc.save();
   return Buffer.from(pdfBytes);
 }
