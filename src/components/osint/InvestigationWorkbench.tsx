@@ -88,6 +88,7 @@ const QUICK_EXAMPLES: Record<string, Array<{ label: string; value: string }>> = 
     { label: "octocat", value: "octocat" },
   ],
   phone: [
+    { label: "+8801712345678", value: "+8801712345678" },
     { label: "+14155552671", value: "+14155552671" },
     { label: "+442079460958", value: "+442079460958" },
   ],

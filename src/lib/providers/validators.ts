@@ -174,6 +174,15 @@ export function validateAndNormalizeHash(raw: string): {
   );
 }
 
+/**
+ * Converts a Bangladeshi mobile number written without "+" (01712-345678, 8801712345678) to
+ * +880 form. Returns null for anything else: other local numbers do not reveal their country.
+ */
+function normalizeBangladeshMobile(raw: string): string | null {
+  const match = /^(?:0|(?:00)?880)(1[3-9]\d{8})$/.exec(raw.replace(/[\s()-]/g, ""));
+  return match ? `+880${match[1]}` : null;
+}
+
 export function validateAndNormalizePhone(raw: string, defaultCountry?: string): {
   e164: string;
   international: string;
@@ -184,14 +193,14 @@ export function validateAndNormalizePhone(raw: string, defaultCountry?: string):
   isPossible: boolean;
   type?: string;
 } {
-  const cleaned = raw.trim();
+  const cleaned = (!defaultCountry && normalizeBangladeshMobile(raw)) || raw.trim();
   const parsed = parsePhoneNumberFromString(
     cleaned,
     defaultCountry ? (defaultCountry.toUpperCase() as never) : undefined
   );
   if (!parsed || !parsed.isPossible()) {
     throw new TargetValidationError(
-      "Invalid phone number format. Provide international E.164 format (e.g., +14155552671).",
+      "Invalid phone number format. Start with + and the country code (e.g., +8801712345678). Only Bangladeshi mobile numbers can be entered without it (e.g., 01712345678).",
       "INVALID_PHONE"
     );
   }
@@ -235,7 +244,7 @@ export function detectTargetType(rawInput: string): TargetType {
   if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(val)) return "email";
   if (ipaddr.isValid(val.replace(/^\[|\]$/g, ""))) return "ip";
   if (/^[a-f0-9]{32}$|^[a-f0-9]{40}$|^[a-f0-9]{64}$|^[a-f0-9]{128}$/i.test(val)) return "hash";
-  if (/^\+[1-9][\d\s()-]{6,20}$/.test(val)) return "phone";
+  if (/^\+[1-9][\d\s()-]{6,20}$/.test(val) || normalizeBangladeshMobile(val)) return "phone";
   const domainCandidate = val.endsWith(".") ? val.slice(0, -1) : val;
   if (
     domainCandidate.includes(".") &&
