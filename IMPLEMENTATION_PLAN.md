@@ -1,5 +1,7 @@
 # Sentinel OSINT — Phased Implementation Plan
 
+> **Historical document.** This is the original build plan, not a description of the app today, and some items were never built. For current status, see [`FEATURE_MATRIX.md`](./FEATURE_MATRIX.md) and [`LIMITATIONS.md`](./LIMITATIONS.md).
+
 ## Execution Mandate & Engineering Strategy
 
 Sentinel OSINT is implemented across six incremental, continuously runnable, test-verified phases. Every phase leaves the application buildable, secure, and synchronized with `FEATURE_MATRIX.md` and `IMPLEMENTATION_TRACKER.json`.

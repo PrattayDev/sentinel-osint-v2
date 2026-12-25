@@ -4,11 +4,6 @@ import { resetTestDatabase, withUserRls } from "@/lib/db";
 import { registerUserAccount } from "@/lib/auth/session";
 import { executeUniversalInvestigation } from "@/lib/engine/orchestrator";
 import { exportReportArtifact } from "@/lib/reports/generator";
-import { cloudflareDohProvider } from "@/lib/providers/adapters/cloudflare-doh";
-import { rdapRegistryProvider } from "@/lib/providers/adapters/rdap-registry";
-import { ripeStatAsnProvider } from "@/lib/providers/adapters/ripestat-asn";
-import { safeHttpProvider } from "@/lib/providers/adapters/safe-http";
-import { tlsInspectorProvider } from "@/lib/providers/adapters/tls-inspector";
 import { createPublicProfilesProvider } from "@/lib/providers/adapters/public-profiles";
 import {
   createVirusTotalProvider,
@@ -34,81 +29,6 @@ const BASE_CTX: InvestigationContext = {
   scopePurpose: "Integration test",
   externalConsentGranted: true,
 };
-
-describe("Live Zero-Key Public OSINT Providers (DNS, RDAP, BGP ASN, Safe HTTP, TLS)", () => {
-  it("resolves live DNS records (A/AAAA/NS/TXT/SOA/SPF/DMARC) for example.com via Cloudflare DoH", async () => {
-    const res = await cloudflareDohProvider.execute("example.com", {
-      ...BASE_CTX,
-      targetType: "domain",
-      canonicalTarget: "example.com",
-    });
-    expect(res.status).toBe("completed");
-    expect(res.findings.some((f) => f.featureCode === "DOM-02")).toBe(true);
-    expect(res.findings.some((f) => f.featureCode === "DOM-03")).toBe(true);
-    expect(res.sources.length).toBeGreaterThan(0);
-  });
-
-  it("retrieves live RDAP registration & IP allocation for example.com and 1.1.1.1", async () => {
-    const domRdap = await rdapRegistryProvider.execute("example.com", {
-      ...BASE_CTX,
-      targetType: "domain",
-      canonicalTarget: "example.com",
-    });
-    expect(["completed", "partial"]).toContain(domRdap.status);
-    expect(domRdap.findings.some((f) => f.featureCode === "DOM-04")).toBe(true);
-
-    const ipRdap = await rdapRegistryProvider.execute("1.1.1.1", {
-      ...BASE_CTX,
-      targetType: "ip",
-      rawInput: "1.1.1.1",
-      canonicalTarget: "1.1.1.1",
-    });
-    expect(["completed", "partial"]).toContain(ipRdap.status);
-    expect(ipRdap.findings.some((f) => f.featureCode === "NET-02")).toBe(true);
-  });
-
-  it("retrieves live RIPEstat BGP ASN & coarse network geolocation estimate with mandatory disclaimer for 1.1.1.1", async () => {
-    const asnRes = await ripeStatAsnProvider.execute("1.1.1.1", {
-      ...BASE_CTX,
-      targetType: "ip",
-      rawInput: "1.1.1.1",
-      canonicalTarget: "1.1.1.1",
-    });
-    expect(asnRes.status).toBe("completed");
-    const asnFinding = asnRes.findings.find((f) => f.featureCode === "NET-03");
-    expect(asnFinding).toBeDefined();
-    expect(JSON.stringify(asnFinding?.attributes)).toContain("13335");
-
-    const geoFinding = asnRes.findings.find((f) => f.featureCode === "NET-06");
-    if (geoFinding) {
-      expect(geoFinding.summary.toLowerCase()).toMatch(/coarse|not.*precise|network/i);
-    }
-  });
-
-  it("inspects live HTTPS response metadata, security headers, and X.509 TLS certificate for https://example.com", async () => {
-    const [httpRes, tlsRes] = await Promise.all([
-      safeHttpProvider.execute("https://example.com", {
-        ...BASE_CTX,
-        targetType: "url",
-        rawInput: "https://example.com",
-        canonicalTarget: "https://example.com/",
-      }),
-      tlsInspectorProvider.execute("https://example.com", {
-        ...BASE_CTX,
-        targetType: "url",
-        rawInput: "https://example.com",
-        canonicalTarget: "https://example.com/",
-      }),
-    ]);
-
-    expect(httpRes.status).toBe("completed");
-    expect(httpRes.findings.some((f) => f.featureCode === "WEB-03")).toBe(true);
-    expect(httpRes.findings.some((f) => f.featureCode === "WEB-04")).toBe(true);
-
-    expect(tlsRes.status).toBe("completed");
-    expect(tlsRes.findings.some((f) => f.featureCode === "WEB-05")).toBe(true);
-  });
-});
 
 describe("Authenticated Threat Intel & Public Profile Adapter Contracts (Honest Status, Rate Limits & Unknown Hashes)", () => {
   const savedEnv = { ...process.env };

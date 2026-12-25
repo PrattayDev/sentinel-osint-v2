@@ -1,60 +1,52 @@
 # Production Deployment Guide (`DEPLOYMENT.md`)
 
-Sentinel OSINT is architected for hybrid cloud deployment using **Vercel** (Next.js App Router frontend & serverless API routes), **Supabase** (managed PostgreSQL 16 + Auth + Row-Level Security), and an optional standalone **Node.js Worker** + **Redis** queue for long-running background jobs.
+Sentinel OSINT runs on **Vercel** with a **hosted PostgreSQL** database such as Neon or Supabase. Both are required. Nothing else needs to run.
 
 ---
 
-## 1. Architecture Overview in Production
+## 1. How It Runs in Production
 
-1. **Web & API Tier (Vercel)**:
-   - Serves the Next.js 15 App Router dashboard and `/api/*` endpoints.
-   - Configured via [`vercel.json`](./vercel.json) with strict `Cache-Control: no-store` on `/api/*`, security headers (`CSP`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`) in [`next.config.ts`](./next.config.ts), and 30–60s function timeouts for synchronous lookups and PDF report rendering.
-2. **Database & Tenant Isolation Tier (Supabase PostgreSQL)**:
-   - Hosts all 21 application tables with `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`.
-   - Apply migrations in strict order:
-     1. [`supabase/migrations/0001_initial_schema.sql`](./supabase/migrations/0001_initial_schema.sql)
-     2. [`supabase/migrations/0002_rls_policies.sql`](./supabase/migrations/0002_rls_policies.sql)
-3. **Background Worker Tier (Railway / Render / Fly.io / Cloud Run Worker)**:
-   - Runs `npm run worker` ([`worker/index.ts`](./worker/index.ts)) connected to `REDIS_URL` (e.g., Upstash Redis or managed Redis) to process queued multi-provider investigations outside serverless execution limits.
+- **Web and API (Vercel)**: serves the dashboard and `/api/*`. Security headers are set in [`next.config.ts`](./next.config.ts), and function time limits and `Cache-Control: no-store` for the API in [`vercel.json`](./vercel.json).
+- **Database (PostgreSQL)**: holds all data. Every application table has `FORCE ROW LEVEL SECURITY`.
+- **Migrations**: the app applies new files in [`supabase/migrations`](./supabase/migrations) by itself, the first time a new version connects to the database. Do **not** run them by hand as well: the app would try to apply them again and fail.
 
-> **Important Serverless Note**: Do **not** rely on local embedded PGlite (`.data/pg`) on ephemeral serverless filesystems (such as Vercel Functions). Always configure `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` for cloud deployments, or deploy on a persistent container/VM with a mounted volume (`PGLITE_DATA_DIR`).
+> **Without `DATABASE_URL`, data does not survive on Vercel.** The built-in PGlite database is only for local use, or for a single server with a persistent disk (`PGLITE_DATA_DIR`).
 
 ---
 
-## 2. Step-by-Step Cloud Deployment
+## 2. Deploy to Vercel
 
-### Step 1: Provision Supabase PostgreSQL
-1. Create a new Supabase project (`https://supabase.com/dashboard`).
-2. Open the Supabase SQL Editor (or use `supabase db push`) and execute:
-   - `supabase/migrations/0001_initial_schema.sql`
-   - `supabase/migrations/0002_rls_policies.sql`
-3. Copy `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY`.
-
-### Step 2: Deploy Next.js App to Vercel
-1. Import the repository into Vercel (`https://vercel.com/new`).
-2. Configure **Encrypted Environment Variables** (Production & Preview):
-   - `NODE_ENV=production`
-   - `SESSION_SECRET=<at least 32 cryptographically random hex bytes>`
+1. Create a PostgreSQL database and copy its connection string. The database user must be able to create tables and roles.
+2. Import the repository into Vercel (`https://vercel.com/new`).
+3. Set these environment variables for **Production**:
+   - `DATABASE_URL=postgresql://...`
+   - `SESSION_SECRET=<at least 32 random bytes in hex>`
    - `NEXT_PUBLIC_APP_URL=https://your-production-domain.com`
-   - `NEXT_PUBLIC_SUPABASE_URL=...`
-   - `NEXT_PUBLIC_SUPABASE_ANON_KEY=...`
-   - `SUPABASE_SERVICE_ROLE_KEY=...`
-   - Optional `REDIS_URL=...`
-   - Any optional OSINT API keys from [`API_KEYS_SETUP.md`](./API_KEYS_SETUP.md) (`VIRUSTOTAL_API_KEY`, `ABUSEIPDB_API_KEY`, `HIBP_API_KEY`, etc.).
-3. Deploy and verify `GET https://your-production-domain.com/api/health` returns `{"status":"ok"}`.
+   - `RESEND_API_KEY` and `EMAIL_FROM`, for password reset emails. The default sender only delivers to your own Resend account address, so verify a domain first.
+   - Optional provider keys from [`API_KEYS_SETUP.md`](./API_KEYS_SETUP.md).
+4. For **Preview**, use a different `DATABASE_URL`, such as a separate Neon branch. A preview that shares the production database reads, changes and migrates production data.
+5. Deploy, then check that `https://your-production-domain.com/api/health` returns `"status":"ok"` and `"persistentDatabase":true`.
 
-### Step 3: Deploy Optional Background Worker (When `REDIS_URL` Is Configured)
-1. Provision a small Node.js 22 container/service on Railway, Render, Fly.io, or Google Cloud Run Jobs/Services using the same repository.
-2. Set start command:
-   ```bash
-   npm run worker
-   ```
-3. Provide the identical `SESSION_SECRET`, Supabase credentials, `REDIS_URL`, and OSINT provider API keys.
+### Optional: Supabase Auth
+Built-in accounts work with any PostgreSQL database. To use Supabase Auth instead, also set `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_ANON_KEY`, and keep `DATABASE_URL` pointed at the Supabase database. MFA is not available in this mode.
+
+### Optional: Background Worker
+`npm run worker` deletes expired investigations and audit entries according to each workspace's retention settings. Without it, automatic deletion does not happen. It does not process investigations yet. Give it the same `DATABASE_URL` and `SESSION_SECRET` as the app.
 
 ---
 
-## 3. Pre-Launch Security Checklist
-- [ ] `SESSION_SECRET` is unique and `>= 32` random bytes (enforced automatically by `getEnv()` in `NODE_ENV=production`).
-- [ ] Zero secret provider keys use the `NEXT_PUBLIC_` prefix.
-- [ ] `0002_rls_policies.sql` is applied and `FORCE ROW LEVEL SECURITY` is active on all workspace tables.
-- [ ] `NEXT_PUBLIC_APP_URL` matches the exact HTTPS domain so CSRF `Origin` checks pass for legitimate browser requests and reject cross-origin POST/PATCH/DELETE calls.
+## 3. Updating
+
+1. Open a pull request. [CI](./.github/workflows/ci.yml) runs the type check, lint, tests and production build.
+2. If the change adds a migration, back up the database before merging.
+3. Merge into `main`. Vercel deploys it to production.
+
+---
+
+## 4. Pre-Launch Checklist
+- [ ] `/api/health` reports `"persistentDatabase":true`.
+- [ ] `SESSION_SECRET` is unique and at least 32 random bytes (the app refuses to start in production otherwise).
+- [ ] `NEXT_PUBLIC_APP_URL` is the exact HTTPS address, so reset links work and session cookies are marked `Secure`.
+- [ ] Previews use a different database from production.
+- [ ] No provider key uses the `NEXT_PUBLIC_` prefix.
+- [ ] You have read the known gaps in [`LIMITATIONS.md`](./LIMITATIONS.md).

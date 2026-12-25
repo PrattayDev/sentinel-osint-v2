@@ -31,8 +31,8 @@ Implemented in `src/lib/security/ssrf-guard.ts` and enforced on **all** URL, HTT
 7. **Timeouts & Stream Size Caps**: Strict per-hop connect/read timeout (8 seconds) and streaming response body cap (1 MB max for HTML metadata) immediately abort oversized streams.
 
 ### 2.2 Authentication, Session Security & Authorization
-- **Server-Side Identity Resolution**: User identity is resolved exclusively on the server via verified session cookies (Supabase SSR JWT verification or HMAC-SHA256 + database-backed revocable session tokens in local PostgreSQL mode). Client-supplied `userId` or `role` fields are ignored/rejected.
-- **Cookie Hardening**: `HttpOnly`, `SameSite=Lax`, `Secure` (in production HTTPS), scoped `Path=/`.
+- **Server-Side Identity Resolution**: User identity is resolved exclusively on the server via verified session cookies (Supabase SSR JWT verification or random session tokens, stored only as SHA-256 hashes and revocable, for built-in accounts). Client-supplied `userId` or `role` fields are ignored/rejected.
+- **Cookie Hardening**: `HttpOnly`, `SameSite=Lax`, `Secure` (in production HTTPS), scoped `Path=/`. Cross-site request forgery protection relies on `SameSite=Lax` and JSON request bodies. The server does not check the `Origin` header.
 - **Privilege Separation**: System `admin` status resides in a server-controlled column protected by database triggers/policies preventing self-promotion.
 - **Multi-Layer Access Control**:
   1. Application service checks workspace membership (`workspace_members`) and case ownership before executing queries.
@@ -44,7 +44,7 @@ Implemented in `src/lib/security/ssrf-guard.ts` and enforced on **all** URL, HTT
 - **Schema Validation**: Every API route validates request bodies, query parameters, and route UUIDs with strict `zod` schemas.
 - **Untrusted Provider Content Sanitization**: HTML tags, `<script>` blocks, `javascript:` URIs, event handlers, and ASCII control characters are stripped/encoded before storage and rendering. React's JSX escaping is used everywhere; `dangerouslySetInnerHTML` is prohibited for investigation data.
 - **CSV Formula Injection Prevention**: All CSV cells beginning with `=`, `+`, `-`, `@`, `\t`, `\r`, or `\n` (including after leading whitespace) are prefixed with a literal single quote (`'`) and wrapped in escaped double quotes.
-- **Subprocess Safety**: Any optional local binary invocation (`exiftool`, `tesseract`) uses `child_process.execFile` with `shell: false`, explicit argument arrays, working-directory isolation, strict timeouts, and `maxBuffer` caps—never passing user filenames or options through a shell.
+- **No Subprocesses**: The app never runs external programs. File inspection uses in-process libraries only.
 
 ### 2.4 File Upload Security & Media Privacy
 - **Upload Size Limit**: Hard cap of 10 MB per uploaded file enforced prior to full buffering.
@@ -52,15 +52,15 @@ Implemented in `src/lib/security/ssrf-guard.ts` and enforced on **all** URL, HTT
 - **No Macro or Embedded Script Execution**: PDF and OOXML metadata inspection parses static header/dictionary properties only; embedded JavaScript, OpenAction, XFA, or VBA macros are flagged as structural indicators and never executed.
 - **Sensitive Geolocation Redaction by Default**: EXIF GPS latitude/longitude coordinates are stripped from default views and marked `locationRedacted: true`. Viewing raw coordinates requires explicit authorized-analyst action and generates an `audit_events` entry.
 - **No Biometric / Facial Identification**: Facial recognition and private-person image identification are strictly prohibited by architecture and policy.
-- **Ephemeral Processing**: Uploaded bytes are processed in memory or isolated temporary storage and deleted immediately after metadata/hash extraction unless explicitly saved under workspace retention rules.
+- **Ephemeral Processing**: Uploaded bytes are processed in memory and never stored. Only the extracted metadata and hashes are saved.
 
 ### 2.5 Rate Limiting, Quotas & Abuse Prevention
 - **Per-User Rate Limits**: Sliding-window enforcement on authentication endpoints (brute-force protection), investigation creation, file uploads, and exports. Counts are stored in PostgreSQL under hashed keys, so all server instances share one limit. If the database is unreachable, each instance limits on its own.
-- **Per-Provider Rate Limits & Concurrency**: Individual provider adapters enforce bounded concurrency and provider-specific rate limits, surfacing `rate_limited` with `Retry-After` telemetry instead of hammering upstream services.
+- **Per-Provider Rate Limits & Concurrency**: Each investigation runs at most 4 providers at once, and each user is limited to 30 lookups per provider per minute. Limits from upstream services are reported as `rate_limited`.
 - **Audit Logging**: Privileged and privacy-sensitive operations (login failures, account deletion, case creation/deletion, sensitive coordinate reveal, retention purge, admin actions) emit structured `audit_events`.
 
 ### 2.6 Privacy, Ethics & Lawful-Use Safeguards
 - **Responsible-Use Gate**: Account registration requires explicit acceptance of lawful, ethical OSINT terms and monitored-access notice.
-- **Third-Party Provider Disclosure & Consent**: Universal Search displays which external providers will receive the target identifier and requires user confirmation before dispatching external API queries for sensitive identifier types (e.g., email addresses).
+- **Third-Party Provider Disclosure & Consent**: Universal Search displays which external providers will receive the target identifier. A consent checkbox, ticked by default, can be cleared to use local checks only.
 - **No Unauthorized Enumeration or Active Scanning**: Active port scanning, credential dump retrieval, login/account-recovery enumeration, CAPTCHA bypassing, and private carrier/subscriber lookups are excluded by design.
-- **Data Retention & Hard Deletion**: Users and workspace admins can configure retention windows and trigger immediate cryptographic/database hard deletion of investigations, cases, and user accounts (`ON DELETE CASCADE` + audit confirmation).
+- **Data Retention & Hard Deletion**: Users and workspace admins can configure retention windows and trigger immediate database hard deletion of investigations, cases, and user accounts (`ON DELETE CASCADE`). Automatic deletion has a known gap: see [`LIMITATIONS.md`](./LIMITATIONS.md).

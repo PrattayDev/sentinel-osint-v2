@@ -1,5 +1,6 @@
 {
   "project": "Sentinel OSINT",
+  "note": "Historical build log. Statuses here were set by hand and are not kept up to date. See FEATURE_MATRIX.md and LIMITATIONS.md for current status.",
   "version": "1.0.0",
   "lastUpdated": "2026-10-29T18:15:00+06:00",
   "tasks": [

@@ -9,7 +9,7 @@ The platform follows a modular, layered architecture designed around four non-ne
 1. **Verifiable Provenance & Epistemic Honesty**: Every finding records its exact provider adapter, query timestamp, observation timestamp, raw/normalized source reference, confidence classification (`confirmed`, `high`, `medium`, `low`, `unverified`), and sensitivity level. Unconfigured or failing providers are surfaced transparently (`not_configured`, `rate_limited`, `failed`, `partial`)—never masked with synthetic data.
 2. **Defense-in-Depth Security**: All outbound network inspection passes through a centralized SSRF & DNS-rebinding guard with IP-pinned sockets. All database operations enforce both server-side authorization and PostgreSQL Row Level Security (RLS). All untrusted provider outputs, uploaded files, and exported reports undergo strict validation and sanitization.
 3. **Provider Adapter Isolation**: Intelligence sources implement a uniform `OsintProvider<TInput, TResult>` contract with independent timeouts, sliding-window rate limits, bounded concurrency, and explicit user disclosure before sending identifiers to external third-party APIs.
-4. **Dual-Runtime PostgreSQL Portability**: The persistence layer runs identical PostgreSQL DDL and RLS policies across **Supabase PostgreSQL** (production/cloud via `@supabase/ssr`) and **Embedded PostgreSQL 16** (`@electric-sql/pglite` persisted locally for zero-credential local execution and deterministic RLS integration testing). The active database/auth backend is explicitly reported via `/api/health` and the Settings/Integrations UI.
+4. **Dual-Runtime PostgreSQL Portability**: The persistence layer runs identical PostgreSQL DDL and RLS policies across **hosted PostgreSQL** (such as Neon or Supabase, via `DATABASE_URL`) and **Embedded PostgreSQL 16** (`@electric-sql/pglite` persisted locally for zero-credential local execution and deterministic RLS integration testing). The active database/auth backend is explicitly reported via `/api/health` and the Settings/Integrations UI.
 
 ---
 
@@ -35,7 +35,7 @@ flowchart TB
     end
 
     subgraph Worker["Background Execution & Provider Framework"]
-        Queue["Job Runner (Redis Queue / Bounded Async Worker)"]
+        Queue["Inline Job Runner (max 4 providers at once)"]
         Registry["OsintProvider Adapter Registry"]
         SSRF["SSRF & DNS-Pinning Safe HTTP/TLS Client"]
         MediaBox["Sandboxed File Forensics (Magic Bytes, EXIF, Hash, PDF, OCR)"]
@@ -44,7 +44,7 @@ flowchart TB
 
     subgraph Storage["Persistence & Security Boundary"]
         PG[("PostgreSQL (Supabase Cloud / Local PGlite PG16)\nRow Level Security Enabled")]
-        Audit["Immutable Audit & Usage Event Log"]
+        Audit["Audit & Usage Event Log"]
     end
 
     Client --> AuthGuard
@@ -66,11 +66,12 @@ flowchart TB
 ## 3. Directory Structure
 
 ```text
-d:\Sentinel OSINT\
+sentinel-osint-v2/
 ├── supabase/
 │   └── migrations/
 │       ├── 0001_initial_schema.sql      # Full normalized PostgreSQL schema & indexes
-│       └── 0002_rls_policies.sql        # Row Level Security policies & helper functions
+│       ├── 0002_rls_policies.sql        # Row Level Security policies & helper functions
+│       └── 0003 onward                  # Later changes, applied automatically in order
 ├── src/
 │   ├── app/                             # Next.js App Router pages & API route handlers
 │   │   ├── (auth)/                      # Login, Signup (with ethical-use notice), Reset Password
@@ -106,10 +107,8 @@ d:\Sentinel OSINT\
 │   │       └── settings/                # Workspace, retention policy, audit log, profile
 │   ├── components/
 │   │   ├── layout/                      # Sidebar, Topbar, ThemeToggle, CommandSearch
-│   │   ├── ui/                          # Accessible shadcn/ui primitives
-│   │   ├── osint/                       # ConfidenceBadge, ProvenanceCard, ProviderConsentPanel
-│   │   ├── graph/                       # React Flow custom entity nodes & edge inspectors
-│   │   └── charts/                      # Recharts telemetry visualizations
+│   │   ├── osint/                       # Investigation workbench, findings table, status badges
+│   │   └── settings/                    # MFA settings
 │   └── lib/
 │       ├── config/                      # Zod environment validation & runtime feature flags
 │       ├── db/                          # Dual Supabase / PGlite PostgreSQL client & migrations runner
@@ -121,12 +120,13 @@ d:\Sentinel OSINT\
 │       ├── reports/                     # PDF generator, CSV formula-safe serializer, STIX 2.1 builder
 │       └── ai/                          # Optional AI interpretation service with strict untrusted-data fencing
 ├── worker/
-│   └── index.ts                         # Standalone Node.js worker for long-running queued jobs
+│   └── index.ts                         # Optional worker: retention clean-up (see LIMITATIONS.md)
 ├── tests/
 │   ├── unit/                            # Input validators, normalizers, CSV-safe, sanitizers
 │   ├── security/                        # SSRF, DNS rebinding, RLS isolation, authz, upload abuse
-│   ├── integration/                     # Provider adapters, investigation engine, exports, API routes
-│   └── e2e/                             # Playwright browser workflow & responsive navigation tests
+│   ├── integration/                     # Provider adapters, investigation engine, exports, migrations
+│   ├── live/                            # Checks against real outside services
+│   └── e2e/                             # Playwright browser workflow
 └── IMPLEMENTATION_TRACKER.json          # Machine-readable milestone and task verification ledger
 ```
 
@@ -147,7 +147,7 @@ Core relational entities:
 - `cases`, `case_investigations`, `case_notes`: Isolated case workspaces (`draft`, `active`, `completed`, `archived`) with non-predictable UUIDv4 identifiers, timeline events, investigator ownership, and authorization notes.
 - `reports` & `report_exports`: Immutable snapshots of generated reports and export artifacts (`pdf`, `json`, `csv`, `stix`).
 - `provider_configuration`: Workspace-scoped metadata (never exposing secret keys to browsers).
-- `usage_events`, `audit_events`, `retention_policies`: Tamper-evident operational telemetry, security audit trails for privileged/destructive operations, and automated hard-deletion retention rules.
+- `usage_events`, `audit_events`, `retention_policies`: Operational telemetry, security audit trails for privileged/destructive operations (users cannot edit or delete entries), and retention rules.
 
 ---
 
@@ -168,7 +168,7 @@ Core relational entities:
 | R-01 | SSRF or DNS rebinding via URL/redirect/TLS inspection targeting internal networks or cloud IMDS (`169.254.169.254`) | High | Critical | Pre-flight DNS resolution, full IPv4/IPv6/NAT64/mapped-IPv6 CIDR blocklist, IP-pinned custom `http.Agent`/`https.Agent`, manual hop-by-hop redirect validation, port allowlist, response byte cap. |
 | R-02 | Cross-tenant data leakage via predictable IDs or missing server filters | Medium | Critical | Non-sequential UUIDv4 keys, mandatory server-side workspace membership checks on every query/mutation, plus enforced PostgreSQL RLS policies verified by automated tests. |
 | R-03 | False identity attribution from coincidental username or email matches | High | High | Explicit `unverified` / `low` confidence classification on handle matches; UI safeguards prohibiting automatic person-level merging; mandatory analyst verification status on graph edges. |
-| R-04 | Malicious file upload (polyglot, zip bomb, macro-bearing doc, SVG XSS, huge EXIF) | Medium | High | Strict 10 MB byte cap, magic-byte header verification, safe pure-JS/sandboxed binary parsing (`execFile` with `shell: false`), zero macro/JS execution, immediate temp cleanup, default GPS coordinate redaction. |
+| R-04 | Malicious file upload (polyglot, zip bomb, macro-bearing doc, SVG XSS, huge EXIF) | Medium | High | Strict 10 MB byte cap, magic-byte header verification, in-process parsing in memory with no external programs, zero macro/JS execution, default GPS coordinate redaction. |
 | R-05 | Spreadsheet formula injection in CSV exports | Medium | High | Dedicated CSV cell neutralizer prefixing `'` on leading `=`, `+`, `-`, `@`, `\t`, `\r`, `\n` characters before RFC 4180 quoting. |
 | R-06 | Prompt injection from untrusted webpage titles/WHOIS strings into optional AI summary | Medium | Medium | AI layer disabled by default, requires explicit opt-in consent, wraps evidence as structured untrusted JSON data blocks with strict system instructions prohibiting instruction-following or source fabrication. |
 | R-07 | Upstream free-tier rate limiting (`crt.sh`, RDAP, VirusTotal, RIPEstat) | High | Low | Per-provider token buckets, short timeouts, graceful `rate_limited` status reporting, partial-result preservation. |
