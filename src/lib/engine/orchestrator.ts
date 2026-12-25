@@ -6,6 +6,7 @@ import { checkSlidingWindowRateLimit } from "@/lib/security/rate-limiter";
 import { recordAuditEvent, recordUsageEvent } from "@/lib/security/audit";
 import { isRedisConfigured } from "@/lib/config/env";
 import { AppError } from "@/lib/api-helpers";
+import { logger } from "@/lib/logger";
 import { toSafeIsoTimestamp } from "@/lib/utils";
 import { canonicalizeTarget, detectTargetType } from "@/lib/providers/validators";
 import { getProvidersForTargetType, ALL_OSINT_PROVIDERS } from "@/lib/providers/registry";
@@ -55,6 +56,28 @@ export function cancelRunningInvestigation(investigationId: string): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * Cancellation may be handled by a different server instance, which cannot reach this
+ * instance's AbortController, so the database status is the source of truth.
+ */
+async function isCancelledInDatabase(userId: string, investigationId: string): Promise<boolean> {
+  try {
+    return await withUserRls(userId, async (tx) => {
+      const res = await tx.query<{ status: string }>(
+        "SELECT status FROM public.investigations WHERE id = $1",
+        [investigationId]
+      );
+      return res.rows[0]?.status === "cancelled";
+    });
+  } catch (err) {
+    logger.warn("Could not check investigation cancellation status", {
+      investigationId,
+      error: (err as Error).message,
+    });
+    return false;
+  }
 }
 
 const TARGET_TYPE_TO_ENTITY_TYPE: Record<TargetType, ExtractedEntity["entityType"]> = {
@@ -272,6 +295,13 @@ export async function executeUniversalInvestigation(
         concurrencyLimit(async (): Promise<ProviderResult> => {
           const startedAt = Date.now();
           const nowIso = new Date().toISOString();
+
+          if (
+            !abortController.signal.aborted &&
+            (await isCancelledInDatabase(params.userId, investigationId))
+          ) {
+            abortController.abort();
+          }
 
           if (abortController.signal.aborted) {
             return {
@@ -526,7 +556,7 @@ export async function executeUniversalInvestigation(
 
   // 5. Persist provider_executions, evidence_sources, findings, entities, and entity_relationships inside RLS
   const persistNowIso = new Date().toISOString();
-  await withUserRls(params.userId, async (tx) => {
+  const persistedStatus = await withUserRls(params.userId, async (tx) => {
     const sourceKeyToDbId = new Map<string, string>();
 
     for (const src of allSources) {
@@ -619,9 +649,7 @@ export async function executeUniversalInvestigation(
           (workspace_id, investigation_id, entity_type, canonical_value, label, confidence, attributes, last_seen_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, NOW())
          ON CONFLICT (workspace_id, entity_type, canonical_value)
-         DO UPDATE SET
-           investigation_id = EXCLUDED.investigation_id,
-           last_seen_at = NOW()
+         DO UPDATE SET last_seen_at = NOW()
          RETURNING id`,
         [
           params.workspaceId,
@@ -636,6 +664,7 @@ export async function executeUniversalInvestigation(
       entityKeyToDbId.set(`${ent.entityType}:${ent.canonicalValue}`, entRes.rows[0].id);
     }
 
+    const relationshipEvidence = new Map<string, string | null>();
     for (const rel of relationshipList) {
       let srcId = entityKeyToDbId.get(`${rel.sourceType}:${rel.sourceValue}`);
       if (!srcId) {
@@ -665,13 +694,14 @@ export async function executeUniversalInvestigation(
       const evId = rel.sourceKey ? sourceKeyToDbId.get(rel.sourceKey) ?? null : null;
       const provId = String((rel.metadata as Record<string, unknown>)?.providerId ?? "engine");
 
-      await tx.query(
+      const relRes = await tx.query<{ id: string }>(
         `INSERT INTO public.entity_relationships
           (workspace_id, investigation_id, source_entity_id, target_entity_id, relationship_type,
            source_provider, evidence_source_id, confidence, verification_status, observed_at, metadata)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
          ON CONFLICT (workspace_id, source_entity_id, target_entity_id, relationship_type, source_provider)
-         DO UPDATE SET observed_at = EXCLUDED.observed_at`,
+         DO UPDATE SET observed_at = EXCLUDED.observed_at
+         RETURNING id`,
         [
           params.workspaceId,
           investigationId,
@@ -686,7 +716,30 @@ export async function executeUniversalInvestigation(
           JSON.stringify(rel.metadata ?? {}),
         ]
       );
+      const relId = relRes.rows[0].id;
+      relationshipEvidence.set(relId, relationshipEvidence.get(relId) ?? evId);
     }
+
+    // Entities and relationships are shared across the workspace; links record that this run saw them
+    await tx.query(
+      `INSERT INTO public.investigation_entities (investigation_id, entity_id, workspace_id)
+       SELECT $1::uuid, entity_id, $2::uuid FROM unnest($3::uuid[]) AS entity_id
+       ON CONFLICT DO NOTHING`,
+      [investigationId, params.workspaceId, Array.from(new Set(entityKeyToDbId.values()))]
+    );
+    await tx.query(
+      `INSERT INTO public.investigation_relationships
+        (investigation_id, relationship_id, workspace_id, evidence_source_id)
+       SELECT $1::uuid, relationship_id, $2::uuid, evidence_source_id
+       FROM unnest($3::uuid[], $4::uuid[]) AS l(relationship_id, evidence_source_id)
+       ON CONFLICT DO NOTHING`,
+      [
+        investigationId,
+        params.workspaceId,
+        Array.from(relationshipEvidence.keys()),
+        Array.from(relationshipEvidence.values()),
+      ]
+    );
 
     const summaryStats = {
       findingsCount: allFindings.length,
@@ -698,19 +751,26 @@ export async function executeUniversalInvestigation(
       providersNotConfigured: providerResults.filter((r) => r.status === "not_configured").length,
     };
 
-    await tx.query(
+    // A cancellation recorded while providers were running must not be overwritten
+    const updated = await tx.query<{ status: string }>(
       `UPDATE public.investigations
-       SET status = $1, summary_stats = $2::jsonb, completed_at = NOW()
-       WHERE id = $3`,
+       SET status = CASE WHEN status = 'cancelled' THEN status ELSE $1::text END,
+           summary_stats = $2::jsonb,
+           completed_at = COALESCE(completed_at, NOW())
+       WHERE id = $3
+       RETURNING status`,
       [finalStatus, JSON.stringify(summaryStats), investigationId]
     );
 
     await tx.query(
       `UPDATE public.investigation_jobs
-       SET status = $1, completed_at = NOW()
+       SET status = CASE WHEN status = 'cancelled' THEN status ELSE $1::text END,
+           completed_at = COALESCE(completed_at, NOW())
        WHERE id = $2`,
       [finalStatus, jobId]
     );
+
+    return updated.rows[0]?.status ?? finalStatus;
   });
 
   await recordAuditEvent({
@@ -723,7 +783,7 @@ export async function executeUniversalInvestigation(
     metadata: {
       targetType: resolvedType,
       canonicalTarget: canonical,
-      status: finalStatus,
+      status: persistedStatus,
       findingsCount: allFindings.length,
     },
   });
@@ -742,16 +802,33 @@ export async function getInvestigationDetails(userId: string, investigationId: s
     }
     const [providersRes, findingsRes, sourcesRes, entitiesRes, relsRes] = await Promise.all([
       tx.query("SELECT * FROM public.provider_executions WHERE investigation_id = $1 ORDER BY created_at ASC", [investigationId]),
-      tx.query("SELECT * FROM public.findings WHERE investigation_id = $1 ORDER BY created_at ASC", [investigationId]),
-      tx.query("SELECT * FROM public.evidence_sources WHERE investigation_id = $1 ORDER BY created_at ASC", [investigationId]),
-      tx.query("SELECT * FROM public.entities WHERE investigation_id = $1 ORDER BY created_at ASC", [investigationId]),
       tx.query(
-        `SELECT r.*, se.canonical_value AS source_value, se.entity_type AS source_type, se.label AS source_label,
+        // Never select redacted_data here: it is only available through the audited reveal action
+        `SELECT id, workspace_id, investigation_id, evidence_source_id, provider_id, module, feature_code,
+                category, title, summary, severity, confidence, sensitivity, attributes, tags, bookmarked,
+                dedup_key, observed_at, queried_at, created_at,
+                (redacted_data IS NOT NULL) AS has_redacted_data
+         FROM public.findings WHERE investigation_id = $1 ORDER BY created_at ASC`,
+        [investigationId]
+      ),
+      tx.query("SELECT * FROM public.evidence_sources WHERE investigation_id = $1 ORDER BY created_at ASC", [investigationId]),
+      tx.query(
+        `SELECT e.* FROM public.investigation_entities l
+         JOIN public.entities e ON e.id = l.entity_id
+         WHERE l.investigation_id = $1 ORDER BY e.created_at ASC`,
+        [investigationId]
+      ),
+      tx.query(
+        `SELECT r.id, r.workspace_id, l.investigation_id, r.source_entity_id, r.target_entity_id,
+                r.relationship_type, r.source_provider, l.evidence_source_id, r.confidence,
+                r.verification_status, r.observed_at, r.metadata, r.created_at,
+                se.canonical_value AS source_value, se.entity_type AS source_type, se.label AS source_label,
                 te.canonical_value AS target_value, te.entity_type AS target_type, te.label AS target_label
-         FROM public.entity_relationships r
+         FROM public.investigation_relationships l
+         JOIN public.entity_relationships r ON r.id = l.relationship_id
          JOIN public.entities se ON se.id = r.source_entity_id
          JOIN public.entities te ON te.id = r.target_entity_id
-         WHERE r.investigation_id = $1`,
+         WHERE l.investigation_id = $1`,
         [investigationId]
       ),
     ]);

@@ -12,19 +12,13 @@ export async function GET(req: NextRequest) {
     const graph = await withUserRls(user.id, async (tx) => {
       const params: unknown[] = [user.defaultWorkspaceId];
       let entityInvClause = "";
-      let relInvClause = "";
+      let linkInvClause = "";
       if (invId) {
         z.string().uuid().parse(invId);
         params.push(invId);
-        entityInvClause = `AND (
-          investigation_id = $2
-          OR id IN (
-            SELECT source_entity_id FROM public.entity_relationships WHERE workspace_id = $1 AND investigation_id = $2
-            UNION
-            SELECT target_entity_id FROM public.entity_relationships WHERE workspace_id = $1 AND investigation_id = $2
-          )
-        )`;
-        relInvClause = "AND r.investigation_id = $2";
+        entityInvClause =
+          "AND id IN (SELECT entity_id FROM public.investigation_entities WHERE investigation_id = $2)";
+        linkInvClause = "AND l.investigation_id = $2";
       }
 
       const [entities, relationships] = await Promise.all([
@@ -37,13 +31,21 @@ export async function GET(req: NextRequest) {
           params
         ),
         tx.query(
-          `SELECT r.id, r.investigation_id, r.source_entity_id, r.target_entity_id,
-                  r.relationship_type, r.source_provider, r.evidence_source_id,
+          // One link per relationship: the selected investigation's, or the latest one with evidence
+          `SELECT r.id, link.investigation_id, r.source_entity_id, r.target_entity_id,
+                  r.relationship_type, r.source_provider, link.evidence_source_id,
                   r.confidence, r.verification_status, r.observed_at,
                   es.citation_label, es.source_url
            FROM public.entity_relationships r
-           LEFT JOIN public.evidence_sources es ON es.id = r.evidence_source_id
-           WHERE r.workspace_id = $1 ${relInvClause}
+           JOIN LATERAL (
+             SELECT l.investigation_id, l.evidence_source_id
+             FROM public.investigation_relationships l
+             WHERE l.relationship_id = r.id ${linkInvClause}
+             ORDER BY (l.evidence_source_id IS NULL), l.created_at DESC
+             LIMIT 1
+           ) link ON true
+           LEFT JOIN public.evidence_sources es ON es.id = link.evidence_source_id
+           WHERE r.workspace_id = $1
            LIMIT 400`,
           params
         ),
