@@ -3,7 +3,7 @@ import exifr from "exifr";
 import sharp, { type Metadata } from "sharp";
 import { PDFDocument } from "pdf-lib";
 import JSZip from "jszip";
-import * as cheerio from "cheerio";
+import { readXmlElements } from "@/lib/parsers/markup";
 import { sanitizeAttributeValue, sanitizeUntrustedText } from "@/lib/security/sanitize";
 import { withUserRls } from "@/lib/db";
 import { recordAuditEvent } from "@/lib/security/audit";
@@ -210,7 +210,7 @@ async function inspectPdfSafe(buffer: Buffer) {
   };
 }
 
-async function inspectOoxmlSafe(buffer: Buffer) {
+export async function inspectOoxmlSafe(buffer: Buffer) {
   let zip: JSZip;
   try {
     zip = await JSZip.loadAsync(buffer);
@@ -266,21 +266,18 @@ async function inspectOoxmlSafe(buffer: Buffer) {
   };
 
   if (coreXml) {
-    const $ = cheerio.load(coreXml, { xmlMode: true });
-    metadata.title = sanitizeUntrustedText($("dc\\:title, title").first().text(), 300) || null;
-    metadata.creator = sanitizeUntrustedText($("dc\\:creator, creator").first().text(), 200) || null;
-    metadata.lastModifiedBy =
-      sanitizeUntrustedText($("cp\\:lastModifiedBy, lastModifiedBy").first().text(), 200) || null;
-    metadata.created =
-      sanitizeUntrustedText($("dcterms\\:created, created").first().text(), 80) || null;
-    metadata.modified =
-      sanitizeUntrustedText($("dcterms\\:modified, modified").first().text(), 80) || null;
+    const core = readXmlElements(coreXml, ["title", "creator", "lastModifiedBy", "created", "modified"]);
+    metadata.title = sanitizeUntrustedText(core.title, 300) || null;
+    metadata.creator = sanitizeUntrustedText(core.creator, 200) || null;
+    metadata.lastModifiedBy = sanitizeUntrustedText(core.lastModifiedBy, 200) || null;
+    metadata.created = sanitizeUntrustedText(core.created, 80) || null;
+    metadata.modified = sanitizeUntrustedText(core.modified, 80) || null;
   }
 
   if (appXml) {
-    const $ = cheerio.load(appXml, { xmlMode: true });
-    metadata.application = sanitizeUntrustedText($("Application").first().text(), 200) || null;
-    metadata.company = sanitizeUntrustedText($("Company").first().text(), 200) || null;
+    const app = readXmlElements(appXml, ["Application", "Company"]);
+    metadata.application = sanitizeUntrustedText(app.Application, 200) || null;
+    metadata.company = sanitizeUntrustedText(app.Company, 200) || null;
   }
 
   return metadata;

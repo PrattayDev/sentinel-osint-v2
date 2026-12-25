@@ -32,15 +32,13 @@ export const createInvestigationSchema = z.object({
     .min(5, "Investigation scope & lawful purpose statement is required (min 5 chars)")
     .max(1000),
   authorizationConfirmed: z.literal(true, {
-    errorMap: () => ({
-      message: "You must confirm lawful authorization / public-source scope.",
-    }),
+    error: "You must confirm lawful authorization / public-source scope.",
   }),
   externalDisclosureAccepted: z.boolean().default(true),
   selectedProviderIds: z.array(z.string()).optional(),
   tags: z.array(z.string().trim().max(40)).max(15).optional(),
   caseId: z.string().uuid().optional(),
-  extraOptions: z.record(z.unknown()).optional(),
+  extraOptions: z.record(z.string(), z.unknown()).optional(),
 });
 
 export type CreateInvestigationInput = z.infer<typeof createInvestigationSchema>;

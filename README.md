@@ -45,7 +45,7 @@ Sentinel OSINT is a security-hardened, centralized Open-Source Intelligence (OSI
 ## Quick Start (Local Development)
 
 ### 1. Prerequisites
-- **Node.js** `>= 20.11` (verified on Node.js `v22.23.4` LTS)
+- **Node.js** `22.22` or later (also `24.15+` or `26+`), which the test tools need
 - **npm** `>= 10`
 
 ### 2. Install & Migrate

@@ -62,9 +62,7 @@ export const registerInputSchema = z.object({
     .regex(/[a-z]/, "Password must contain at least one lowercase letter")
     .regex(/[0-9]/, "Password must contain at least one digit"),
   acceptEthicalUse: z.literal(true, {
-    errorMap: () => ({
-      message: "You must accept the Lawful & Ethical OSINT Responsible-Use terms to register.",
-    }),
+    error: "You must accept the Lawful & Ethical OSINT Responsible-Use terms to register.",
   }),
 });
 

@@ -1,5 +1,5 @@
-import * as cheerio from "cheerio";
 import { sha256Hex } from "@/lib/auth/crypto";
+import { readHtmlMetadata } from "@/lib/parsers/markup";
 import { sanitizeUntrustedText } from "@/lib/security/sanitize";
 import {
   safeHttpInspect,
@@ -31,7 +31,7 @@ const SECURITY_HEADERS = [
 function detectPassiveTechnologies(
   headers: Record<string, string>,
   htmlSnippet: string,
-  $: cheerio.CheerioAPI
+  generatorTag: string
 ): string[] {
   const detected = new Set<string>();
   const server = (headers["server"] ?? "").toLowerCase();
@@ -51,7 +51,7 @@ function detectPassiveTechnologies(
   if (poweredBy.includes("php")) detected.add("PHP");
   if (poweredBy.includes("asp.net")) detected.add("ASP.NET");
 
-  const generator = sanitizeUntrustedText($('meta[name="generator"]').attr("content") ?? "", 120);
+  const generator = sanitizeUntrustedText(generatorTag, 120);
   if (generator) detected.add(`Generator: ${generator}`);
   if (htmlSnippet.includes("wp-content/")) detected.add("WordPress");
 
@@ -263,18 +263,10 @@ export function createSafeHttpProvider(
         // HTML Metadata & Passive Technology Analysis (DOM-10, DOM-13, WEB-10, WEB-11)
         if (contentType.toLowerCase().includes("html") && resp.body.length > 0) {
           const htmlStr = resp.body.toString("utf8");
-          const $ = cheerio.load(htmlStr);
-          const pageTitle = sanitizeUntrustedText($("title").first().text(), 300);
-          const metaDesc = sanitizeUntrustedText(
-            $('meta[name="description"]').attr("content") ??
-              $('meta[property="og:description"]').attr("content") ??
-              "",
-            500
-          );
-          const canonicalHref = sanitizeUntrustedText(
-            $('link[rel="canonical"]').attr("href") ?? "",
-            500
-          );
+          const metadata = readHtmlMetadata(htmlStr);
+          const pageTitle = sanitizeUntrustedText(metadata.title, 300);
+          const metaDesc = sanitizeUntrustedText(metadata.description, 500);
+          const canonicalHref = sanitizeUntrustedText(metadata.canonicalHref, 500);
 
           const metaFeature = context.targetType === "domain" ? "DOM-13" : "WEB-10";
           findings.push({
@@ -300,7 +292,11 @@ export function createSafeHttpProvider(
             dedupKey: `${metaFeature.toLowerCase()}:${resp.finalUrl}`,
           });
 
-          const techs = detectPassiveTechnologies(resp.headers, htmlStr.slice(0, 65536), $);
+          const techs = detectPassiveTechnologies(
+            resp.headers,
+            htmlStr.slice(0, 65536),
+            metadata.generator
+          );
           const techFeature = context.targetType === "domain" ? "DOM-10" : "WEB-11";
           findings.push({
             providerId: this.id,

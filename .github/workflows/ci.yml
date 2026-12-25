@@ -29,7 +29,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
-      # Reports known vulnerabilities without blocking: some have no safe fix yet
+      # Reports known vulnerabilities without blocking, since new ones can appear at any time
       - run: npm audit --omit=dev
         continue-on-error: true
 
