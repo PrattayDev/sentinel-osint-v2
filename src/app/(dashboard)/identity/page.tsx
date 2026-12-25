@@ -51,9 +51,9 @@ export default function IdentityIntelligencePage() {
         <InvestigationWorkbench
           key="phone-wb"
           heading="Identity Intelligence — Phone Format & ITU Numbering Plan"
-          description="Local libphonenumber ITU-T E.164 format verification, country calling prefix, and numbering plan range classification (zero external carrier/HLR queries)."
+          description="Local libphonenumber ITU-T E.164 format verification, country calling prefix, and numbering plan range classification (zero external carrier/HLR queries). Start with + and the country code. Bangladeshi mobile numbers also work without it, so 017… is read as +880 17…"
           lockedTargetType="phone"
-          placeholder="+14155552671"
+          placeholder="+8801712345678 or 01712345678"
         />
       )}
     </div>

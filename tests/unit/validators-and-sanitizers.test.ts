@@ -79,6 +79,39 @@ describe("Target Validators & Canonicalization", () => {
     expect(dispFinding?.attributes.isDisposable).toBe(true);
   });
 
+  it("accepts Bangladeshi mobile numbers in the formats people write them", () => {
+    for (const input of [
+      "01712345678",
+      "01712-345678",
+      " 017 1234 5678 ",
+      "(017) 12345678",
+      "8801712345678",
+      "880 1712-345678",
+      "008801712345678",
+      "+8801712345678",
+      "+880 1712-345678",
+    ]) {
+      const phone = validateAndNormalizePhone(input);
+      expect([input, phone.e164, phone.countryCode, phone.isValid]).toEqual([input, "+8801712345678", "BD", true]);
+      if (!input.startsWith("(")) expect([input, detectTargetType(input)]).toEqual([input, "phone"]);
+    }
+    for (const operator of ["013", "014", "015", "016", "017", "018", "019"]) {
+      expect(validateAndNormalizePhone(`${operator}12345678`).isValid).toBe(true);
+    }
+  });
+
+  it("does not guess a country for other local numbers or mistake other input for a phone number", () => {
+    for (const input of ["0171234567", "017123456789", "01112345678", "0212345678", "2025550123", "8800212345678"]) {
+      expect(() => validateAndNormalizePhone(input)).toThrow(TargetValidationError);
+      expect([input, detectTargetType(input)]).not.toEqual([input, "phone"]);
+    }
+    expect(detectTargetType("user01712345678")).toBe("username");
+    expect(detectTargetType("a".repeat(21) + "01712345678")).toBe("hash");
+    // An explicit country still wins
+    expect(validateAndNormalizePhone("01712345678", "GB").countryCode).not.toBe("BD");
+    expect(validateAndNormalizePhone("+441712345678").e164).toBe("+441712345678");
+  });
+
   it("validates ITU-T E.164 phone numbers and extracts numbering plan metadata without subscriber lookup", async () => {
     const phone = validateAndNormalizePhone("+1 415 555 2671");
     expect(phone.e164).toBe("+14155552671");
