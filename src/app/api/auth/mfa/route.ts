@@ -5,12 +5,20 @@ import {
   enrollUserTotpMfa,
   requireServerSession,
 } from "@/lib/auth/session";
-import { handleApiError } from "@/lib/api-helpers";
+import { getClientIp, handleApiError } from "@/lib/api-helpers";
 
-export async function POST() {
+export async function POST(req: NextRequest) {
   try {
     const user = await requireServerSession();
-    const enrollment = await enrollUserTotpMfa(user.id, user.email);
+    const input = z
+      .object({
+        password: z.string().min(1).max(128),
+        currentCode: z.string().trim().max(8).optional(),
+      })
+      .parse(await req.json());
+    const enrollment = await enrollUserTotpMfa(user.id, user.email, input, {
+      ipAddress: getClientIp(req),
+    });
     return NextResponse.json(enrollment);
   } catch (err) {
     return handleApiError(err);

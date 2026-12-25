@@ -15,6 +15,9 @@ export default function SettingsGovernancePage() {
   const [mfaEnabled, setMfaEnabled] = useState(false);
   const [mfaSecret, setMfaSecret] = useState<string | null>(null);
   const [mfaCode, setMfaCode] = useState("");
+  const [mfaFormOpen, setMfaFormOpen] = useState(false);
+  const [mfaPassword, setMfaPassword] = useState("");
+  const [mfaCurrentCode, setMfaCurrentCode] = useState("");
   const [auditEvents, setAuditEvents] = useState<Array<Record<string, unknown>>>([]);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -83,12 +86,28 @@ export default function SettingsGovernancePage() {
     }
   }
 
-  async function initiateMfa() {
+  function closeMfaForm() {
+    setMfaFormOpen(false);
+    setMfaPassword("");
+    setMfaCurrentCode("");
+  }
+
+  async function initiateMfa(e: React.FormEvent) {
+    e.preventDefault();
     setErrorBanner(null);
-    const res = await fetch("/api/auth/mfa", { method: "POST" });
+    setStatusBanner(null);
+    const res = await fetch("/api/auth/mfa", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        password: mfaPassword,
+        currentCode: mfaEnabled ? mfaCurrentCode : undefined,
+      }),
+    });
     if (res.ok) {
       const d = await res.json();
       setMfaSecret(d.secret);
+      closeMfaForm();
     } else {
       const d = await res.json().catch(() => ({}));
       setErrorBanner(d.error || "Unable to initiate MFA enrollment.");
@@ -249,17 +268,73 @@ export default function SettingsGovernancePage() {
               Status: <span className="font-semibold text-foreground">{mfaEnabled ? "ENABLED" : "Not Enrolled"}</span>
             </p>
           </div>
-          {!mfaEnabled && !mfaSecret && (
+          {!mfaFormOpen && !mfaSecret && (
             <button
               type="button"
-              onClick={initiateMfa}
+              onClick={() => setMfaFormOpen(true)}
               className="inline-flex items-center gap-2 rounded-lg border border-amber-400 bg-amber-100 px-4 py-2 text-xs font-bold text-amber-950 hover:bg-amber-200 dark:border-amber-500/40 dark:bg-amber-500/20 dark:text-amber-200"
             >
               <Shield className="h-4 w-4" />
-              <span>Enroll Authenticator</span>
+              <span>{mfaEnabled ? "Replace Authenticator" : "Enroll Authenticator"}</span>
             </button>
           )}
         </div>
+
+        {mfaFormOpen && !mfaSecret && (
+          <form onSubmit={initiateMfa} className="space-y-3 border-t border-border pt-4 max-w-xs">
+            <div>
+              <label htmlFor="mfa-password" className="block text-xs font-semibold mb-1.5">
+                Confirm your password
+              </label>
+              <input
+                id="mfa-password"
+                type="password"
+                autoComplete="current-password"
+                required
+                maxLength={128}
+                value={mfaPassword}
+                onChange={(e) => setMfaPassword(e.target.value)}
+                className="w-full rounded-lg border border-input bg-background px-3.5 py-2 focus:border-amber-500 focus:outline-none"
+              />
+            </div>
+            {mfaEnabled && (
+              <div>
+                <label htmlFor="mfa-current-code" className="block text-xs font-semibold mb-1.5">
+                  Code from your current authenticator
+                </label>
+                <input
+                  id="mfa-current-code"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  required
+                  maxLength={6}
+                  value={mfaCurrentCode}
+                  onChange={(e) => setMfaCurrentCode(e.target.value)}
+                  className="w-full rounded-lg border border-input bg-background px-3.5 py-2 focus:border-amber-500 focus:outline-none font-mono"
+                />
+                <p className="mt-1.5 text-xs text-muted-foreground">
+                  Your current authenticator keeps working until you verify the new one.
+                </p>
+              </div>
+            )}
+            <div className="flex gap-2.5">
+              <button
+                type="submit"
+                className="rounded-lg bg-gradient-to-r from-amber-400 to-yellow-500 px-4 py-2 text-xs font-bold text-stone-950"
+              >
+                Continue
+              </button>
+              <button
+                type="button"
+                onClick={closeMfaForm}
+                className="rounded-lg border border-border px-4 py-2 text-xs font-bold hover:bg-secondary"
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        )}
 
         {mfaSecret && (
           <form onSubmit={confirmMfa} className="space-y-3 border-t border-border pt-4">

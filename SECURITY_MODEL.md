@@ -37,7 +37,7 @@ Implemented in `src/lib/security/ssrf-guard.ts` and enforced on **all** URL, HTT
 - **Multi-Layer Access Control**:
   1. Application service checks workspace membership (`workspace_members`) and case ownership before executing queries.
   2. PostgreSQL Row Level Security (`FORCE ROW LEVEL SECURITY`) enforces tenant isolation at the database engine layer using `current_setting('request.jwt.claim.sub', true)` / `auth.uid()`.
-- **Optional TOTP MFA**: RFC 6238 Time-Based One-Time Password enrollment and verification supported for analyst accounts.
+- **Optional TOTP MFA**: RFC 6238 Time-Based One-Time Password enrollment and verification supported for analyst accounts. Enrolling requires the password, and replacing an authenticator also requires a current code. Codes are single-use, and wrong codes count toward the same 5-attempt lockout as wrong passwords.
 
 ### 2.3 Input Validation, Output Sanitization & Injection Prevention
 - **Database Queries**: 100% parameterized SQL queries (`$1, $2, ...`) or typed Supabase query builders; zero string-concatenated SQL.
